@@ -16,6 +16,7 @@ fn expect(cond: bool, message: impl Into<String>) -> TestResult {
 fn run(args: &[&str]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_nixos-flakes"))
         .args(args)
+        .env_remove("XDG_RUNTIME_DIR")
         .output()
 }
 
@@ -171,6 +172,8 @@ fn run_isolated(args: &[&str]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_nixos-flakes"))
         .args(args)
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        // Jamais de délégation au démon de la session de développement.
+        .env_remove("XDG_RUNTIME_DIR")
         .env("NIXOS_FLAKES_STATUS_FILE", "/nonexistent/status.json")
         .output()
 }
@@ -380,6 +383,8 @@ fn pkg_search_ignores_broken_config() -> TestResult {
 fn sys_cmd(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_nixos-flakes"));
     c.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        // Jamais de délégation au démon de la session de développement.
+        .env_remove("XDG_RUNTIME_DIR")
         .env("NIXOS_FLAKES_STATUS_FILE", "/nonexistent/status.json")
         .env(
             "NIXOS_FLAKES_SYSTEM_DEFAULTS",
@@ -606,6 +611,8 @@ fn read_commands_work_without_home_or_xdg() -> TestResult {
             .env_clear()
             .env("PATH", &bin)
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            // Jamais de délégation au démon de la session de développement.
+            .env_remove("XDG_RUNTIME_DIR")
             .env("NIXOS_FLAKES_STATUS_FILE", dir.join("status.json"))
             .env("NIXOS_FLAKES_SYSTEM_DEFAULTS", dir.join("absent.toml"))
             .env("NIXOS_FLAKES_LOCK_DIR", dir.join("locks"))

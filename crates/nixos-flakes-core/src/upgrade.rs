@@ -2,7 +2,7 @@
 //! privilégié (qui revient lui-même à la génération précédente si l'activation échoue).
 
 use crate::error::{Error, Result};
-use crate::helper::{self, Done, Mode, Verb};
+use crate::helper::{self, Done, HelperEvent, Mode, Verb};
 use crate::nix::{self, Privilege, UpdateReport};
 use std::path::Path;
 
@@ -26,7 +26,11 @@ pub(crate) trait Backend {
         out: &mut dyn FnMut(&str),
     ) -> Result<UpdateReport>;
     /// `apply switch` par l'assistant privilégié.
-    fn apply(&mut self, out: &mut dyn FnMut(&str)) -> Result<Done>;
+    fn apply(
+        &mut self,
+        out: &mut dyn FnMut(&str),
+        observe: &mut dyn FnMut(HelperEvent<'_>),
+    ) -> Result<Done>;
 }
 
 struct Real(Privilege);
@@ -41,8 +45,12 @@ impl Backend for Real {
         // Le verrou du dépôt est déjà tenu par `upgrade_inputs`.
         nix::update_inputs_unlocked(repo, inputs, out)
     }
-    fn apply(&mut self, out: &mut dyn FnMut(&str)) -> Result<Done> {
-        helper::run(&Verb::Apply(Mode::Switch), self.0, None, out)
+    fn apply(
+        &mut self,
+        out: &mut dyn FnMut(&str),
+        observe: &mut dyn FnMut(HelperEvent<'_>),
+    ) -> Result<Done> {
+        helper::run_observed(&Verb::Apply(Mode::Switch), self.0, None, out, observe)
     }
 }
 
@@ -57,6 +65,18 @@ pub fn upgrade(
     upgrade_inputs(repo, &[], privilege, out)
 }
 
+/// Comme [`upgrade`], en transmettant les événements bruts de l'assistant à `observe`
+/// (progression de la construction).
+pub fn upgrade_observed(
+    repo: &Path,
+    privilege: Privilege,
+    out: &mut dyn FnMut(&str),
+    observe: &mut dyn FnMut(HelperEvent<'_>),
+) -> Result<UpgradeOutcome> {
+    let _lock = crate::repo_lock::acquire(repo)?;
+    upgrade_with(&mut Real(privilege), repo, &[], out, observe)
+}
+
 /// Comme `upgrade`, limité aux inputs `inputs` (vide = tous). En cas d'échec
 /// de l'application, le `flake.lock` d'origine est restauré en entier.
 pub fn upgrade_inputs(
@@ -68,7 +88,7 @@ pub fn upgrade_inputs(
     // Verrou pris une seule fois pour toute la séquence ; `Real` appelle les
     // variantes sans verrou de `nix` (sinon auto-blocage).
     let _lock = crate::repo_lock::acquire(repo)?;
-    upgrade_with(&mut Real(privilege), repo, inputs, out)
+    upgrade_with(&mut Real(privilege), repo, inputs, out, &mut |_| {})
 }
 
 fn restore_lock(path: &Path, backup: &Option<Vec<u8>>) -> Result<()> {
@@ -86,6 +106,7 @@ pub(crate) fn upgrade_with(
     repo: &Path,
     inputs: &[String],
     out: &mut dyn FnMut(&str),
+    observe: &mut dyn FnMut(HelperEvent<'_>),
 ) -> Result<UpgradeOutcome> {
     let lock_path = repo.join("flake.lock");
     let backup = match std::fs::read(&lock_path) {
@@ -122,7 +143,7 @@ pub(crate) fn upgrade_with(
     }
 
     out("Application de la configuration…");
-    let failure = match backend.apply(out) {
+    let failure = match backend.apply(out, observe) {
         Ok(Done::Ok) => return Ok(UpgradeOutcome::Applied(report)),
         Ok(Done::RolledBack(reason)) => {
             out(&format!("Échec de l'application : {reason}"));
@@ -204,7 +225,11 @@ mod tests {
                     .collect(),
             })
         }
-        fn apply(&mut self, _: &mut dyn FnMut(&str)) -> Result<Done> {
+        fn apply(
+            &mut self,
+            _: &mut dyn FnMut(&str),
+            _: &mut dyn FnMut(HelperEvent<'_>),
+        ) -> Result<Done> {
             self.calls.push("apply");
             self.apply.take().unwrap()
         }
@@ -224,7 +249,7 @@ mod tests {
     fn up_to_date_does_not_apply() {
         let d = repo_with_lock("ORIGINE");
         let mut f = fake(0, Ok(Done::Ok));
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
+        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
         assert_eq!(r, UpgradeOutcome::AlreadyUpToDate);
         assert_eq!(f.calls, ["update"]);
     }
@@ -233,7 +258,7 @@ mod tests {
     fn success_keeps_new_lock() {
         let d = repo_with_lock("ORIGINE");
         let mut f = fake(2, Ok(Done::Ok));
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
+        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
         assert!(matches!(r, UpgradeOutcome::Applied(ref rep) if rep.changes.len() == 2));
         assert_eq!(f.calls, ["update", "apply"]);
         assert_eq!(lock(&d), "NOUVEAU");
@@ -244,7 +269,14 @@ mod tests {
         let d = repo_with_lock("ORIGINE");
         let mut f = fake(1, Ok(Done::RolledBack("activation échouée".into())));
         let mut lines = Vec::new();
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |l| lines.push(l.to_string())).unwrap();
+        let r = upgrade_with(
+            &mut f,
+            d.path(),
+            &[],
+            &mut |l| lines.push(l.to_string()),
+            &mut |_| {},
+        )
+        .unwrap();
         match r {
             UpgradeOutcome::RolledBack { report, reason } => {
                 assert_eq!(report.changes.len(), 1);
@@ -267,7 +299,7 @@ mod tests {
             let d = repo_with_lock("ORIGINE");
             let mut f = fake(1, apply);
             assert!(matches!(
-                upgrade_with(&mut f, d.path(), &[], &mut |_| {}),
+                upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}),
                 Err(Error::Helper(_))
             ));
             assert_eq!(lock(&d), "ORIGINE");
@@ -278,7 +310,7 @@ mod tests {
     fn missing_lock_is_removed_on_failure() {
         let d = tempfile::tempdir().unwrap();
         let mut f = fake(1, Ok(Done::RolledBack("x".into())));
-        upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
+        upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
         assert!(!d.path().join("flake.lock").exists());
     }
 
@@ -287,7 +319,7 @@ mod tests {
         let d = repo_with_lock("ORIGINE");
         let mut f = fake(1, Ok(Done::Ok));
         f.update_ok = false;
-        assert!(upgrade_with(&mut f, d.path(), &[], &mut |_| {}).is_err());
+        assert!(upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).is_err());
         assert_eq!(f.calls, ["update"]);
         assert_eq!(lock(&d), "ORIGINE");
     }

@@ -48,8 +48,10 @@ pub const EXIT_USAGE: i32 = 2;
 // ---------------------------------------------------------------------------
 
 /// Mode d'activation de `apply`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
+    #[default]
     Switch,
     Boot,
     Test,
@@ -517,17 +519,39 @@ pub fn command_line(helper: &Path, verb: &Verb, privilege: Privilege, root: bool
     v
 }
 
+/// Événement brut de l'assistant, pour suivre la progression (en plus des lignes lisibles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperEvent<'a> {
+    /// Étape annoncée (`\x1estep …`).
+    Step(Step),
+    /// Ligne `@nix {…}` de `nix build --log-format internal-json` (voir `crate::nixlog`).
+    Nix(&'a str),
+}
+
 /// Lance l'assistant pour `verb` ; chaque ligne lisible va à `out`. `cancel` : drapeau qui,
-/// levé, envoie `cancel` à l'assistant (seulement pris en compte pendant la construction).
+/// levé, envoie `cancel` à l'assistant (seulement pris en compte pendant la construction) ;
+/// `None` : drapeau de la portée d'annulation courante (`crate::cancel`), s'il y en a une.
 pub fn run(
     verb: &Verb,
     privilege: Privilege,
     cancel: Option<&AtomicBool>,
     out: &mut dyn FnMut(&str),
 ) -> Result<Done> {
+    run_observed(verb, privilege, cancel, out, &mut |_| {})
+}
+
+/// Comme [`run`], en transmettant aussi les événements bruts à `observe`.
+pub fn run_observed(
+    verb: &Verb,
+    privilege: Privilege,
+    cancel: Option<&AtomicBool>,
+    out: &mut dyn FnMut(&str),
+    observe: &mut dyn FnMut(HelperEvent<'_>),
+) -> Result<Done> {
     let helper = helper_path()?;
     let argv = command_line(&helper, verb, privilege, crate::fsutil::is_root());
-    run_argv(&argv, cancel, out)
+    let scoped = crate::cancel::current();
+    run_argv(&argv, cancel.or(scoped.as_deref()), out, observe)
 }
 
 const TAIL: usize = 20;
@@ -563,6 +587,7 @@ pub(crate) fn run_argv(
     argv: &[String],
     cancel: Option<&AtomicBool>,
     out: &mut dyn FnMut(&str),
+    observe: &mut dyn FnMut(HelperEvent<'_>),
 ) -> Result<Done> {
     let program = argv.first().cloned().unwrap_or_default();
     let mut cmd = crate::proc::command(&program);
@@ -587,15 +612,23 @@ pub(crate) fn run_argv(
     let mut handle = |line: String, from_stdout: bool, done: &mut Option<Done>| {
         let text = if from_stdout {
             match parse_line(&line) {
-                Line::Marker(Marker::Step(s)) => s.label().to_string(),
+                Line::Marker(Marker::Step(s)) => {
+                    observe(HelperEvent::Step(s));
+                    s.label().to_string()
+                }
                 Line::Marker(Marker::Done(d)) => {
                     *done = Some(d);
                     return;
                 }
-                Line::Text(t) => match nix_log_text(&t) {
-                    Some(t) => t,
-                    None => return,
-                },
+                Line::Text(t) => {
+                    if t.starts_with("@nix ") {
+                        observe(HelperEvent::Nix(&t));
+                    }
+                    match nix_log_text(&t) {
+                        Some(t) => t,
+                        None => return,
+                    }
+                }
             }
         } else {
             sanitize_line(&line)
@@ -952,7 +985,7 @@ mod tests {
             r#"printf '\036step build\n'; echo '@nix {"action":"msg","level":1,"msg":"warning: dirty"}'; echo bruit >&2; printf '\036done ok\n'"#,
         );
         let mut lines = Vec::new();
-        let r = run_argv(&[s], None, &mut |l| lines.push(l.to_string())).unwrap();
+        let r = run_argv(&[s], None, &mut |l| lines.push(l.to_string()), &mut |_| {}).unwrap();
         assert_eq!(r, Done::Ok);
         assert!(
             lines.contains(&Step::Build.label().to_string()),
@@ -969,23 +1002,28 @@ mod tests {
             d.path(),
             r#"echo détail; printf '\036done rolled_back activation\n'; exit 1"#,
         );
-        match run_argv(&[s], None, &mut |_| {}).unwrap() {
+        match run_argv(&[s], None, &mut |_| {}, &mut |_| {}).unwrap() {
             Done::RolledBack(r) => assert!(r.starts_with("activation") && r.contains("détail")),
             o => panic!("{o:?}"),
         }
         let s = script(d.path(), "exit 3");
         assert!(matches!(
-            run_argv(&[s], None, &mut |_| {}),
+            run_argv(&[s], None, &mut |_| {}, &mut |_| {}),
             Err(Error::Helper(_))
         ));
         // Succès annoncé mais code non nul : échec.
         let s = script(d.path(), r#"printf '\036done ok\n'; exit 1"#);
         assert!(matches!(
-            run_argv(&[s], None, &mut |_| {}),
+            run_argv(&[s], None, &mut |_| {}, &mut |_| {}),
             Ok(Done::Failed(_))
         ));
         assert!(matches!(
-            run_argv(&["/nonexistent/helper".into()], None, &mut |_| {}),
+            run_argv(
+                &["/nonexistent/helper".into()],
+                None,
+                &mut |_| {},
+                &mut |_| {}
+            ),
             Err(Error::Spawn { .. })
         ));
     }
@@ -999,7 +1037,7 @@ mod tests {
         );
         let flag = AtomicBool::new(true);
         assert_eq!(
-            run_argv(&[s], Some(&flag), &mut |_| {}).unwrap(),
+            run_argv(&[s], Some(&flag), &mut |_| {}, &mut |_| {}).unwrap(),
             Done::Cancelled
         );
     }

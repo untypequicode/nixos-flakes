@@ -479,17 +479,42 @@ pub fn run(config_path: &Path) -> Vec<Check> {
 
     checks.push(token_check(&token::source()));
 
-    checks.push(match dbus::query_daemon() {
-        Ok(_) => Check::new(Level::Ok, "démon", "joignable sur D-Bus", None),
-        Err(e) => Check::new(
+    checks.push(daemon_check(
+        dbus::daemon_running(),
+        crate::client::Client::connect().map(|c| c.base_url().to_string()),
+    ));
+    checks.push(tray_check(dbus::sni_watcher_present()));
+    checks
+}
+
+/// Démon : nom de bus tenu et tableau de bord (HTTP) joignable.
+fn daemon_check(running: Result<bool, String>, dashboard: Option<String>) -> Check {
+    match (running, dashboard) {
+        (_, Some(url)) => Check::new(
+            Level::Ok,
+            "démon",
+            format!("joignable, tableau de bord sur {url}"),
+            None,
+        ),
+        (Ok(true), None) => Check::new(
+            Level::Warn,
+            "démon",
+            "lancé, mais son tableau de bord ne répond pas (port occupé ?)",
+            Some("« journalctl --user -u nixos-flakes-daemon » donne la cause ; changez dashboard_port si le port est pris."),
+        ),
+        (Ok(false), None) => Check::new(
+            Level::Warn,
+            "démon",
+            "non lancé",
+            Some("lancez « nixos-flakes daemon » (ou activez le service de session du module NixOS)."),
+        ),
+        (Err(e), None) => Check::new(
             Level::Warn,
             "démon",
             e,
             Some("lancez « nixos-flakes daemon » (ou activez le service de session du module NixOS)."),
         ),
-    });
-    checks.push(tray_check(dbus::sni_watcher_present()));
-    checks
+    }
 }
 
 /// Vrai si une ligne est en échec (code de sortie 1).

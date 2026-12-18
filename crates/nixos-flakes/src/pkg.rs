@@ -146,7 +146,7 @@ fn list(repo: &Path) -> CmdResult {
 
 /// Un Fichier de config à réécrire.
 #[derive(Debug)]
-struct Change {
+pub(crate) struct Change {
     path: PathBuf,
     rel: String,
     old: String,
@@ -190,13 +190,18 @@ fn load(repo: &Path, file: &Path) -> Result<Change, String> {
     })
 }
 
-fn plan_add(repo: &Path, file: &Path, location: &str, name: &str) -> Result<Vec<Change>, String> {
+pub(crate) fn plan_add(
+    repo: &Path,
+    file: &Path,
+    location: &str,
+    name: &str,
+) -> Result<Vec<Change>, String> {
     let mut c = load(repo, file)?;
     c.new = cfg::add_package(&c.old, location, name).map_err(|e| e.to_string())?;
     Ok(vec![c])
 }
 
-fn plan_remove(
+pub(crate) fn plan_remove(
     repo: &Path,
     file: &Path,
     location: &str,
@@ -218,15 +223,26 @@ fn split_target(s: &str) -> Result<(PathBuf, String), String> {
 fn plan_move(repo: &Path, from: &str, to: &str, name: &str) -> Result<Vec<Change>, String> {
     let (ff, fid) = split_target(from)?;
     let (tf, tid) = split_target(to)?;
-    let mut a = load(repo, &ff)?;
-    if resolve_file(repo, &tf)? == a.path {
-        let removed = cfg::remove_package(&a.old, &fid, name).map_err(|e| e.to_string())?;
-        a.new = cfg::add_package(&removed, &tid, name).map_err(|e| e.to_string())?;
+    plan_move_parts(repo, &ff, &fid, &tf, &tid, name)
+}
+
+/// Déplacement de `name` de `ff`:`fid` vers `tf`:`tid`.
+pub(crate) fn plan_move_parts(
+    repo: &Path,
+    ff: &Path,
+    fid: &str,
+    tf: &Path,
+    tid: &str,
+    name: &str,
+) -> Result<Vec<Change>, String> {
+    let mut a = load(repo, ff)?;
+    if resolve_file(repo, tf)? == a.path {
+        let removed = cfg::remove_package(&a.old, fid, name).map_err(|e| e.to_string())?;
+        a.new = cfg::add_package(&removed, tid, name).map_err(|e| e.to_string())?;
         return Ok(vec![a]);
     }
-    let mut b = load(repo, &tf)?;
-    let (na, nb) =
-        cfg::move_package(&a.old, &fid, &b.old, &tid, name).map_err(|e| e.to_string())?;
+    let mut b = load(repo, tf)?;
+    let (na, nb) = cfg::move_package(&a.old, fid, &b.old, tid, name).map_err(|e| e.to_string())?;
     a.new = na;
     b.new = nb;
     Ok(vec![a, b])
@@ -272,6 +288,7 @@ fn write_change(path: &Path, content: &str, privilege: Privilege) -> Result<(), 
 fn write_all_with(
     changes: &[Change],
     write: &mut dyn FnMut(&Change, &str) -> Result<(), String>,
+    out: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let mut done: Vec<&Change> = Vec::new();
     for c in changes.iter().rev() {
@@ -286,7 +303,7 @@ fn write_all_with(
             }
             return Err(format!("{} : {e}", c.rel));
         }
-        info(&format!("{} écrit.", c.rel));
+        out(&format!("{} écrit.", c.rel));
         done.push(c);
     }
     Ok(())
@@ -357,11 +374,133 @@ fn commit_with(changes: Vec<Change>, opts: &WriteOpts, input: &mut dyn BufRead) 
             )));
         }
     }
-    write_all_with(&changes, &mut |c, content| {
-        guarded_write(c, content, privilege)
-    })?;
+    write_all_with(
+        &changes,
+        &mut |c, content| guarded_write(c, content, privilege),
+        &mut |l| info(l),
+    )?;
     info("Rien n'est appliqué : lancez « nixos-flakes apply » pour activer.");
     Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// Pour le démon (tableau de bord) : structures, aperçu et écriture sans dialogue.
+// ---------------------------------------------------------------------------
+
+/// Paquet d'un Emplacement.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct PackageJson {
+    pub name: String,
+    /// Faux pour une expression (appel, `if`…) : non modifiable automatiquement.
+    pub simple: bool,
+}
+
+/// Emplacement d'un Fichier de config.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct LocationJson {
+    pub id: String,
+    pub attr_path: String,
+    pub scope: Option<String>,
+    /// Raison de la lecture seule ; `null` si modifiable.
+    pub read_only: Option<String>,
+    pub packages: Vec<PackageJson>,
+}
+
+/// Fichier de config et ses Emplacements.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct FileJson {
+    /// Chemin relatif au dépôt.
+    pub file: String,
+    pub locations: Vec<LocationJson>,
+}
+
+/// Fichiers de config de `repo` qui ont au moins un Emplacement.
+pub(crate) fn list_structured(repo: &Path) -> Vec<FileJson> {
+    let mut files = Vec::new();
+    nix_files(repo, &mut files);
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let src = fs::read_to_string(&path).ok()?;
+            let locs = cfg::list_locations(&src);
+            if locs.is_empty() {
+                return None;
+            }
+            Some(FileJson {
+                file: path
+                    .strip_prefix(repo)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+                locations: locs
+                    .into_iter()
+                    .map(|l| LocationJson {
+                        id: l.id,
+                        attr_path: l.attr_path,
+                        scope: l.scope,
+                        read_only: l.read_only,
+                        packages: l
+                            .entries
+                            .into_iter()
+                            .filter(|e| !e.is_comment_only)
+                            .map(|e| PackageJson {
+                                name: e.name,
+                                simple: e.simple,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// Diff d'un fichier.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DiffJson {
+    pub file: String,
+    pub diff: String,
+}
+
+/// Valide les changements et renvoie leurs diffs, plus vrai si Nix a pu vérifier la syntaxe
+/// (`nix-instantiate`), faux si seul l'analyseur interne l'a fait.
+pub(crate) fn preview(changes: &[Change]) -> Result<(Vec<DiffJson>, bool), String> {
+    let mut nix_checked = true;
+    let mut out = Vec::new();
+    for c in changes.iter().filter(|c| c.old != c.new) {
+        cfg::validate(&c.new).map_err(|e| format!("{} : {e}", c.rel))?;
+        nix_checked &= cfg::validate_with_nix(&c.new).map_err(|e| format!("{} : {e}", c.rel))?;
+        out.push(DiffJson {
+            file: c.rel.clone(),
+            diff: cfg::diff(&c.old, &c.new),
+        });
+    }
+    Ok((out, nix_checked))
+}
+
+/// Valide puis écrit (élévation par pkexec si un dossier n'est pas modifiable) ; renvoie les
+/// fichiers écrits. Refuse si un fichier a changé depuis l'aperçu.
+pub(crate) fn apply_changes(
+    changes: Vec<Change>,
+    out: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, String> {
+    let changes: Vec<Change> = changes.into_iter().filter(|c| c.old != c.new).collect();
+    let (diffs, nix_checked) = preview(&changes)?;
+    for d in &diffs {
+        out(&format!("=== {} ===", d.file));
+        for l in d.diff.lines() {
+            out(l);
+        }
+    }
+    if !nix_checked {
+        out("attention : « nix-instantiate » est introuvable ; seule la syntaxe a été vérifiée.");
+    }
+    write_all_with(
+        &changes,
+        &mut |c, content| guarded_write(c, content, Privilege::Pkexec),
+        out,
+    )?;
+    Ok(changes.iter().map(|c| c.rel.clone()).collect())
 }
 
 #[cfg(test)]
@@ -480,14 +619,18 @@ mod tests {
         )
         .unwrap();
         let mut order = Vec::new();
-        let r = write_all_with(&ch, &mut |c, content| {
-            order.push((c.rel.clone(), content == c.old));
-            if c.rel == "a.nix" && content == c.new {
-                Err("boom".into())
-            } else {
-                Ok(())
-            }
-        });
+        let r = write_all_with(
+            &ch,
+            &mut |c, content| {
+                order.push((c.rel.clone(), content == c.old));
+                if c.rel == "a.nix" && content == c.new {
+                    Err("boom".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| {},
+        );
         assert!(r.is_err());
         assert_eq!(order.len(), 3);
         assert_eq!(order[0], ("modules/b.nix".to_string(), false));

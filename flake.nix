@@ -111,6 +111,7 @@
               home = mkEval {
                 flakePath = "/home/alice/ma config";
                 flakeAttr = "laptop";
+                dashboard.port = 7400;
                 systemRepo.owner = "alice";
               };
               # Dépôt hors /etc et hors du dossier personnel : ACL sur ce chemin.
@@ -133,6 +134,7 @@
               helperOf = e: noCtx "${e.config.services.nixos-flakes.package}/libexec/nixos-flakes-helper";
               timer = e: e.config.systemd.user.timers.nixos-flakes-upgrade;
               userUnit = e: e.config.systemd.user.services.nixos-flakes-upgrade;
+              daemonUnit = e: e.config.systemd.user.services.nixos-flakes-daemon;
               polkitRule = e: noCtx e.config.security.polkit.extraConfig;
               rules = e: e.config.systemd.tmpfiles.rules;
               has = lib.any (lib.hasInfix "A+ /srv/nixos");
@@ -149,6 +151,15 @@
                   etc home
                 )) "flakePath personnalisé";
                 assert lib.assertMsg (lib.hasInfix ''system_attr = "laptop"'' (etc home)) "flakeAttr écrit";
+                # Tableau de bord : port écrit dans les défauts système, xdg-open dans le PATH du démon.
+                assert lib.assertMsg (lib.hasInfix "dashboard_port = 7319" (etc defaults)) "port par défaut";
+                assert lib.assertMsg (lib.hasInfix "dashboard_port = 7400" (etc home)) "dashboard.port écrit";
+                assert lib.assertMsg (lib.any (
+                  p: lib.hasPrefix "xdg-utils" (p.pname or p.name or "")
+                ) (daemonUnit defaults).path) "xdg-utils dans le PATH du démon";
+                assert lib.assertMsg (
+                  !((daemonUnit defaults).environment ? NIXOS_FLAKES_DASHBOARD_DIR)
+                ) "pas de SPA par défaut";
                 # Mise à niveau automatique : minuteur utilisateur, plus aucun service root.
                 assert lib.assertMsg (
                   (timer defaults).timerConfig.OnCalendar == "daily"

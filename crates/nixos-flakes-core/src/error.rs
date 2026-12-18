@@ -47,6 +47,9 @@ pub enum Error {
     /// Fichier de configuration illisible ou non sérialisable.
     #[error("configuration invalide : {0}")]
     Config(String),
+    /// Opération annulée à la demande (le processus en cours a été arrêté).
+    #[error("opération annulée")]
+    Cancelled,
 }
 
 fn format_tail(tail: &str) -> String {

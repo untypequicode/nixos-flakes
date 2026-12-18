@@ -1,30 +1,32 @@
 //! `nixos-flakes daemon` : processus unique de fond de la session.
 //!
-//! Il héberge l'icône d'état, surveille le fichier d'état écrit par la mise à niveau
-//! automatique (minuteur utilisateur), vérifie périodiquement les mises à jour, et expose son état sur
-//! D-Bus (voir `nixos_flakes_core::daemon` et `docs/ARCHITECTURE.md`). L'instance est
-//! unique : il réclame le nom de bus de session et quitte si un autre démon le détient.
+//! Il héberge l'icône d'état, possède les opérations longues (jobs), sert le tableau de bord
+//! (HTTP sur 127.0.0.1, voir `http`), vérifie périodiquement les mises à jour et surveille le
+//! fichier d'état de la mise à niveau automatique. L'instance est unique : il réclame le nom de
+//! bus de session et quitte si un autre démon le détient (D-Bus ne sert qu'à cela et à l'icône).
 
+mod app;
+mod events;
+pub mod http;
+mod jobs;
+mod runner;
 mod tray;
 
+use app::{lock, mtime, App, CheckResult};
 use nixos_flakes_core::config::Config;
-use nixos_flakes_core::daemon::{
-    self as api, CheckSummary, DaemonStatus, UpgradeRecord, BUS_NAME, OBJECT_PATH,
-};
-use nixos_flakes_core::lock::InputChange;
-use nixos_flakes_core::notify;
-use nixos_flakes_core::status;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use nixos_flakes_core::daemon::{self as api, BUS_NAME};
+use nixos_flakes_core::jobs::{LogStore, LOG_FILES_KEPT};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::Notify;
-use zbus::object_server::SignalEmitter;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Période de surveillance du fichier d'état et des demandes.
 const TICK: Duration = Duration::from_secs(5);
+/// Rafraîchissement des informations du minuteur et des générations (icône d'état).
+const TIMER_REFRESH: Duration = Duration::from_secs(60);
+const GENERATIONS_REFRESH: Duration = Duration::from_secs(300);
 
 /// Durée maximale d'un cycle de vérification (tous dépôts), en plus des délais propres
 /// à chaque commande : une vérification bloquée ne fige jamais la boucle.
@@ -45,158 +47,59 @@ impl Drop for BusyGuard {
 const TRAY_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const TRAY_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
-/// État partagé entre l'interface D-Bus, l'icône et la boucle de surveillance.
-pub struct Shared {
-    status: Mutex<DaemonStatus>,
-    /// Réveille la boucle pour une vérification immédiate.
-    pub check_now: Notify,
-}
-
-impl Shared {
-    /// Verrou de l'état ; un mutex empoisonné est récupéré (l'état reste cohérent : il est
-    /// remplacé en bloc).
-    fn lock(&self) -> MutexGuard<'_, DaemonStatus> {
-        self.status.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Objet D-Bus du démon.
-struct Service {
-    shared: Arc<Shared>,
-}
-
-#[zbus::interface(name = "io.github.untypequicode.NixosFlakes.Daemon")]
-impl Service {
-    /// État courant (JSON de `DaemonStatus`).
-    async fn get_status(&self) -> String {
-        self.shared.lock().to_json()
-    }
-
-    /// Demande une vérification immédiate.
-    async fn check_now(&self) {
-        self.shared.check_now.notify_one();
-    }
-
-    /// Émis à chaque changement d'état.
-    #[zbus(signal)]
-    async fn status_changed(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
-}
-
-/// Mises à jour en attente par dépôt (seulement les dépôts vérifiés sans erreur).
-type Pending = HashMap<PathBuf, Vec<InputChange>>;
-
-/// Configuration relue seulement quand la date de modification du fichier change ; une
-/// configuration illisible est signalée une seule fois (pas à chaque tick).
-struct ConfigCache {
-    path: PathBuf,
-    seen: bool,
-    mtime: Option<SystemTime>,
-    loaded: Result<Config, String>,
-}
-
-impl ConfigCache {
-    fn new(path: PathBuf) -> Self {
-        ConfigCache {
-            path,
-            seen: false,
-            mtime: None,
-            loaded: Ok(Config::default()),
-        }
-    }
-
-    /// Configuration courante (rechargée si le fichier a changé).
-    fn get(&mut self) -> Result<Config, String> {
-        let now = mtime(&self.path);
-        if !self.seen || now != self.mtime {
-            self.seen = true;
-            self.mtime = now;
-            self.loaded = Config::load(&self.path).map_err(|e| e.to_string());
-            if let Err(e) = &self.loaded {
-                eprintln!("configuration illisible, vérifications suspendues : {e}");
-            }
-        }
-        self.loaded.clone()
-    }
-}
-
-/// Vérifie les mises à jour du dépôt système et des dépôts suivis (bloquant).
-fn run_check(config: Result<Config, String>) -> (CheckSummary, Pending, Option<Vec<PathBuf>>) {
-    let checked_at = api::now_unix();
-    let config = match config {
-        Ok(c) => c,
-        Err(e) => {
-            let summary = CheckSummary {
-                updates: 0,
-                error: Some(e),
-                checked_at,
-            };
-            // `None` : tous les dépôts sont en échec (configuration illisible).
-            return (summary, Pending::new(), None);
-        }
-    };
-    let mut repos: Vec<_> = config
-        .system_repo_resolved()
-        .into_iter()
-        .map(|r| r.path)
-        .collect();
-    repos.extend(config.tracked.iter().cloned());
-    let mut all = Pending::new();
-    let mut failed = Vec::new();
-    let mut summary = CheckSummary {
-        checked_at,
-        ..Default::default()
-    };
-    for repo in repos {
-        let role = config.role(&repo);
-        let s = status::status(&repo, role, true);
-        let changes = s.pending.unwrap_or_default();
-        let pending = changes.len();
-        summary.updates = summary
-            .updates
-            .saturating_add(u32::try_from(pending).unwrap_or(u32::MAX));
-        match s.error {
-            Some(e) => {
-                failed.push(repo.clone());
-                if summary.error.is_none() {
-                    summary.error = Some(format!("{} : {e}", repo.display()));
-                }
-            }
-            None => {
-                all.insert(repo, changes);
-            }
-        }
-    }
-    (summary, all, Some(failed))
-}
-
-/// Dépôts dont des mises à jour sont nouvelles depuis `known` (nom court, nombre).
-fn new_updates(known: &Pending, fresh: &Pending) -> Vec<(String, usize)> {
-    let mut out: Vec<(String, usize)> = fresh
-        .iter()
-        .filter(|(repo, changes)| {
-            notify::has_new_updates(known.get(*repo).map(Vec::as_slice), changes)
-        })
-        .map(|(repo, changes)| (repo_name(repo), changes.len()))
-        .collect();
-    out.sort();
-    out
-}
-
-fn repo_name(repo: &Path) -> String {
-    repo.file_name().map_or_else(
-        || repo.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
-}
-
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
 /// Intervalle de vérification périodique (`None` = désactivé).
 fn check_interval(config: &Result<Config, String>) -> Option<Duration> {
     let minutes = config.as_ref().map_or(60, |c| c.check_interval_minutes);
     (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Ouvre une page du tableau de bord dans le navigateur (lien à code unique).
+pub fn open_page(app: &App, page: &str) -> Result<(), String> {
+    let d = lock(&app.dashboard).clone();
+    let (Some(url), Some(sec)) = (d.url, d.security) else {
+        return Err(d
+            .error
+            .unwrap_or_else(|| "le serveur du tableau de bord n'est pas démarré".into()));
+    };
+    let code = sec.mint_code().map_err(|e| e.to_string())?;
+    let browser = app.config().ok().and_then(|c| c.browser_command);
+    crate::open::launch_browser(
+        &crate::open::auth_url(&url, &code, page),
+        browser.as_deref(),
+    )
+    .map(|_| ())
+}
+
+/// Relit l'état du minuteur de la mise à niveau automatique (bloquant).
+pub fn refresh_timer(app: &App) {
+    let out = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            tray::TIMER_UNIT,
+            "-p",
+            "LoadState",
+            "-p",
+            "ActiveState",
+            "-p",
+            "NextElapseUSecRealtime",
+            "--timestamp=unix",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let info = match out {
+        Ok(o) if o.status.success() => tray::parse_timer(&String::from_utf8_lossy(&o.stdout)),
+        _ => app::TimerInfo::default(),
+    };
+    let changed = {
+        let mut cur = lock(&app.timer);
+        let changed = *cur != info;
+        *cur = info;
+        changed
+    };
+    if changed {
+        app.tray_refresh.notify_one();
+    }
 }
 
 /// Point d'entrée : bloque jusqu'à SIGTERM/SIGINT. `config_path` : fichier de configuration
@@ -206,21 +109,24 @@ pub fn run(config_path: PathBuf) -> Result<ExitCode, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("runtime : {e}"))?;
-    runtime.block_on(serve(config_path))
+    let res = runtime.block_on(serve(config_path));
+    // Sans attendre les tâches bloquantes restantes (notification qui attend un clic…).
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    res
 }
 
 /// Icône d'état avec relance temporisée (échec du démarrage ou chute de l'hôte).
 struct TrayKeeper {
-    shared: Arc<Shared>,
+    app: Arc<App>,
     handle: Option<ksni::Handle<tray::StatusTray>>,
     delay: Duration,
     next_try: Instant,
 }
 
 impl TrayKeeper {
-    fn new(shared: Arc<Shared>) -> Self {
+    fn new(app: Arc<App>) -> Self {
         TrayKeeper {
-            shared,
+            app,
             handle: None,
             delay: TRAY_BACKOFF_MIN,
             next_try: Instant::now(),
@@ -240,8 +146,9 @@ impl TrayKeeper {
         }
         use ksni::TrayMethods;
         let tray = tray::StatusTray {
-            status: self.shared.lock().clone(),
-            shared: self.shared.clone(),
+            model: tray::TrayModel::from_app(&self.app),
+            app: self.app.clone(),
+            rt: tokio::runtime::Handle::current(),
         };
         // Sans hôte StatusNotifier, l'icône apparaîtra dès qu'il sera là.
         match tray.assume_sni_available(true).spawn().await {
@@ -257,6 +164,14 @@ impl TrayKeeper {
                 self.next_try = Instant::now() + self.delay;
                 self.delay = (self.delay * 2).min(TRAY_BACKOFF_MAX);
             }
+        }
+    }
+
+    /// Met l'icône à jour avec l'état courant du démon.
+    async fn refresh(&self) {
+        if let Some(h) = &self.handle {
+            let model = tray::TrayModel::from_app(&self.app);
+            h.update(|t| t.model = model).await;
         }
     }
 }
@@ -278,23 +193,13 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
-    let shared = Arc::new(Shared {
-        status: Mutex::new(DaemonStatus::default()),
-        check_now: Notify::new(),
-    });
-
-    let builder = zbus::connection::Builder::session()
-        .and_then(|b| {
-            b.serve_at(
-                OBJECT_PATH,
-                Service {
-                    shared: shared.clone(),
-                },
-            )
-        })
+/// Réclame le nom de bus de session sans file d'attente ; `Ok(None)` : un autre démon le tient.
+async fn claim_bus_name() -> Result<Option<zbus::Connection>, String> {
+    let connection = zbus::connection::Builder::session()
+        .map_err(|e| format!("D-Bus : {e}"))?
+        .build()
+        .await
         .map_err(|e| format!("D-Bus : {e}"))?;
-    let connection = builder.build().await.map_err(|e| format!("D-Bus : {e}"))?;
     // `Builder::name` met en file d'attente au lieu d'échouer : on réclame le nom sans file
     // d'attente pour garantir l'instance unique.
     let reply = zbus::fdo::DBusProxy::new(&connection)
@@ -306,247 +211,138 @@ async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
         )
         .await
         .map_err(|e| format!("D-Bus : {e}"))?;
-    if !matches!(
+    Ok(matches!(
         reply,
         zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner
-    ) {
+    )
+    .then_some(connection))
+}
+
+/// Vérification complète des dépôts surveillés (périodique, forcée ou après une mise à niveau).
+async fn periodic_check(app: Arc<App>, cfg: Result<Config, String>, guard: BusyGuard) {
+    let outcome = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            runner::check_all(&cfg)
+        }),
+    )
+    .await;
+    let (results, config_error): (Vec<CheckResult>, Option<String>) = match outcome {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => (Vec::new(), Some(format!("vérification interrompue : {e}"))),
+        Err(_) => (
+            Vec::new(),
+            Some(format!(
+                "vérification interrompue : délai de {} min dépassé",
+                CHECK_TIMEOUT.as_secs() / 60
+            )),
+        ),
+    };
+    if let Some(e) = &config_error {
+        eprintln!("{e}");
+    }
+    lock(&app.cache).checking = false;
+    app.record_check(results, true, config_error);
+}
+
+async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
+    let Some(_bus) = claim_bus_name().await? else {
         eprintln!("le démon nixos-flakes est déjà lancé.");
         return Ok(ExitCode::SUCCESS);
-    }
-    let iface = connection
-        .object_server()
-        .interface::<_, Service>(OBJECT_PATH)
-        .await
-        .map_err(|e| format!("D-Bus : {e}"))?;
+    };
 
-    let mut tray = TrayKeeper::new(shared.clone());
+    let store = LogStore::default_dir().map(|d| LogStore::new(d, LOG_FILES_KEPT));
+    let app = App::new(config_path, Arc::new(runner::RealRunner), store, true);
+    let status_path = api::status_file_path();
+    app.set_upgrade_record(status_path.as_deref().and_then(api::read_upgrade_record));
+    {
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || {
+            a.refresh_generations();
+            refresh_timer(&a);
+        });
+    }
+    let server = http::start(app.clone()).await;
+    tokio::spawn(jobs::flush_loop(app.clone()));
+
+    let mut tray = TrayKeeper::new(app.clone());
     tray.ensure().await;
 
-    let status_path = api::status_file_path();
-    let mut config = ConfigCache::new(config_path);
     let mut last_file = status_path.as_deref().and_then(mtime);
     let mut last_check: Option<Instant> = None;
-    let mut check: Option<CheckSummary> = None;
-    let mut known: Option<Pending> = None;
+    let mut last_timer = Instant::now();
+    let mut last_gens = Instant::now();
     let check_busy = Arc::new(AtomicBool::new(false));
     let mut tick = tokio::time::interval(TICK);
     let stop = shutdown_signal();
     tokio::pin!(stop);
 
     loop {
-        let mut forced = false;
         tokio::select! {
             _ = tick.tick() => {}
-            () = shared.check_now.notified() => forced = true,
+            () = app.tray_refresh.notified() => {
+                tray.refresh().await;
+                continue;
+            }
             () = &mut stop => break,
         }
         tray.ensure().await;
+        if last_timer.elapsed() >= TIMER_REFRESH {
+            last_timer = Instant::now();
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || refresh_timer(&a));
+        }
+        if last_gens.elapsed() >= GENERATIONS_REFRESH {
+            last_gens = Instant::now();
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || a.refresh_generations());
+        }
         let file = status_path.as_deref().and_then(mtime);
         let file_changed = file != last_file;
         last_file = file;
-        let cfg = config.get();
+        if file_changed {
+            app.set_upgrade_record(status_path.as_deref().and_then(api::read_upgrade_record));
+        }
+        let cfg = app.config();
         let due = match (last_check, check_interval(&cfg)) {
             (None, _) => true,
             (Some(t), Some(every)) => t.elapsed() >= every,
             (Some(_), None) => false,
         };
-
-        // Une vérification précédente encore en cours (bloquée au-delà de CHECK_TIMEOUT) : on saute
-        // le cycle plutôt que d'en empiler une autre.
-        let busy = check_busy.load(Ordering::Acquire);
-        if busy && (forced || file_changed || due) {
+        if !(file_changed || due) {
+            continue;
+        }
+        // Une vérification précédente encore en cours (bloquée au-delà de CHECK_TIMEOUT) : on
+        // saute le cycle plutôt que d'en empiler une autre.
+        if check_busy.load(Ordering::Acquire) {
             eprintln!("vérification précédente encore en cours : cycle ignoré.");
+            continue;
         }
-        if !busy && (forced || file_changed || due) {
-            let upgrade = status_path.as_deref().and_then(api::read_upgrade_record);
-            publish(
-                &shared,
-                &iface,
-                tray.handle.as_ref(),
-                check.as_ref(),
-                upgrade,
-                true,
-            )
-            .await;
-            check_busy.store(true, Ordering::Release);
-            let guard = BusyGuard(check_busy.clone());
-            let outcome = tokio::time::timeout(
-                CHECK_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
-                    run_check(cfg)
-                }),
-            )
-            .await;
-            match outcome {
-                Ok(Ok((summary, fresh, failed))) => {
-                    // Notification de bureau pour les mises à jour jamais signalées jusqu'ici
-                    // (la première vérification du démon signale tout ce qui est en attente).
-                    let new = new_updates(known.as_ref().unwrap_or(&Pending::new()), &fresh);
-                    if !new.is_empty() {
-                        let (title, body) = notify::updates_text(&new);
-                        tokio::task::spawn_blocking(move || notify::desktop(&title, &body, false));
-                    }
-                    // Les dépôts en échec gardent leur entrée précédente ; les disparus sont retirés.
-                    let mut next = fresh;
-                    if let Some(old) = known.take() {
-                        for (repo, changes) in old {
-                            let kept = failed.as_ref().is_none_or(|f| f.contains(&repo));
-                            if kept {
-                                next.entry(repo).or_insert(changes);
-                            }
-                        }
-                    }
-                    known = Some(next);
-                    check = Some(summary);
-                }
-                Ok(Err(e)) => {
-                    eprintln!("vérification interrompue : {e}");
-                    check = Some(failed_check(format!("vérification interrompue : {e}")));
-                }
-                Err(_) => {
-                    let msg = format!(
-                        "vérification interrompue : délai de {} min dépassé",
-                        CHECK_TIMEOUT.as_secs() / 60
-                    );
-                    eprintln!("{msg}");
-                    check = Some(failed_check(msg));
-                }
-            }
-            last_check = Some(Instant::now());
-        }
-        let upgrade = status_path.as_deref().and_then(api::read_upgrade_record);
-        publish(
-            &shared,
-            &iface,
-            tray.handle.as_ref(),
-            check.as_ref(),
-            upgrade,
-            false,
-        )
-        .await;
+        app.set_checking(true);
+        check_busy.store(true, Ordering::Release);
+        last_check = Some(Instant::now());
+        // La vérification tourne à part : la boucle continue de servir l'icône pendant ce temps.
+        tokio::spawn(periodic_check(
+            app.clone(),
+            cfg,
+            BusyGuard(check_busy.clone()),
+        ));
     }
 
     eprintln!("arrêt demandé : fermeture du démon.");
     if let Some(handle) = tray.handle.take() {
         handle.shutdown().await;
     }
+    if let Some(s) = server {
+        s.stop().await;
+    }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Résumé d'une vérification qui n'a pas abouti (état d'erreur publié).
-fn failed_check(message: String) -> CheckSummary {
-    CheckSummary {
-        updates: 0,
-        error: Some(message),
-        checked_at: api::now_unix(),
-    }
-}
-
-/// Recalcule l'état ; s'il a changé, le mémorise, émet le signal et met à jour l'icône.
-async fn publish(
-    shared: &Arc<Shared>,
-    iface: &zbus::object_server::InterfaceRef<Service>,
-    tray: Option<&ksni::Handle<tray::StatusTray>>,
-    check: Option<&CheckSummary>,
-    upgrade: Option<UpgradeRecord>,
-    checking: bool,
-) {
-    let new = DaemonStatus::combine(check, upgrade, checking);
-    {
-        let mut current = shared.lock();
-        if *current == new {
-            return;
-        }
-        *current = new.clone();
-    }
-    if let Err(e) = Service::status_changed(iface.signal_emitter(), &new.to_json()).await {
-        eprintln!("signal D-Bus : {e}");
-    }
-    if let Some(handle) = tray {
-        handle.update(|t| t.status = new).await;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn change(name: &str, rev: &str) -> InputChange {
-        InputChange {
-            name: name.into(),
-            old_rev: None,
-            new_rev: Some(rev.into()),
-            old_date: None,
-            new_date: None,
-        }
-    }
-
-    #[test]
-    fn only_unseen_updates_are_notified() {
-        let repo = PathBuf::from("/srv/nixos");
-        let mut known = Pending::new();
-        let mut fresh = Pending::new();
-        fresh.insert(repo.clone(), vec![change("nixpkgs", "1")]);
-        assert_eq!(new_updates(&known, &fresh), [("nixos".to_string(), 1)]);
-        known.insert(repo.clone(), vec![change("nixpkgs", "1")]);
-        assert!(new_updates(&known, &fresh).is_empty());
-        fresh.insert(repo, vec![change("nixpkgs", "2")]);
-        assert_eq!(new_updates(&known, &fresh).len(), 1);
-    }
-
-    #[test]
-    fn interface_name_matches_core_constant() {
-        // L'attribut `#[zbus::interface]` exige un littéral : on vérifie la cohérence ici.
-        assert_eq!(
-            <Service as zbus::object_server::Interface>::name(),
-            api::INTERFACE
-        );
-    }
-
-    #[test]
-    fn config_cache_reloads_only_when_mtime_changes() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("config.toml");
-        std::fs::write(&p, "check_interval_minutes = 7\n").unwrap();
-        let mut cache = ConfigCache::new(p.clone());
-        assert_eq!(cache.get().unwrap().check_interval_minutes, 7);
-        // Même mtime : le contenu n'est pas relu.
-        let m = mtime(&p).unwrap();
-        std::fs::write(&p, "scan_depth = [").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(m)
-            .unwrap();
-        assert_eq!(cache.get().unwrap().check_interval_minutes, 7);
-        // mtime différent : relecture, erreur mémorisée.
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(m + Duration::from_secs(5))
-            .unwrap();
-        assert!(cache.get().is_err());
-        assert!(cache.get().is_err());
-    }
-
-    #[test]
-    fn poisoned_status_mutex_is_recovered() {
-        let shared = Arc::new(Shared {
-            status: Mutex::new(DaemonStatus::default()),
-            check_now: Notify::new(),
-        });
-        let s2 = shared.clone();
-        let _ = std::thread::spawn(move || {
-            let _g = s2.status.lock().unwrap();
-            panic!("empoisonne");
-        })
-        .join();
-        assert!(shared.status.is_poisoned());
-        assert_eq!(shared.lock().to_json(), DaemonStatus::default().to_json());
-    }
 
     #[test]
     fn check_interval_follows_config() {

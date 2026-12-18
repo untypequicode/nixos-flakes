@@ -27,16 +27,40 @@ let
     pkgs.git
     pkgs.nix
     pkgs.libnotify
+    # `nixos-flakes open` et le démon ouvrent le navigateur avec xdg-open.
+    pkgs.xdg-utils
   ];
   systemPath = "/run/wrappers/bin:/run/current-system/sw/bin";
 
   # Réglages propres à certains outils, indexés par nom de crate.
   extras = {
     nixos-flakes = {
-      nativeBuildInputs = [ pkgs.installShellFiles ];
+      nativeBuildInputs = [
+        pkgs.installShellFiles
+        pkgs.copyDesktopItems
+      ];
+      # Entrée de bureau : ouvre le tableau de bord (démarre le démon si besoin), sans dépendre
+      # de la zone de notification (GNOME n'en a pas sans AppIndicator).
+      desktopItems = [
+        (pkgs.makeDesktopItem {
+          name = "nixos-flakes";
+          desktopName = "Gestion des flakes";
+          genericName = "Gestionnaire de flakes NixOS";
+          comment = "Mettre à jour et appliquer les flakes de la machine";
+          exec = "nixos-flakes open";
+          terminal = false;
+          categories = [
+            "System"
+            "Settings"
+          ];
+          icon = "nixos-flakes";
+        })
+      ];
       # L'assistant privilégié va dans libexec, hors de bin et sans enveloppe : pkexec le lance
       # avec un environnement propre et la politique polkit désigne son chemin exact.
       postInstall = ''
+        install -Dm644 crates/nixos-flakes/assets/nixos-flakes.svg \
+          $out/share/icons/hicolor/scalable/apps/nixos-flakes.svg
         mkdir -p $out/libexec
         mv $out/bin/nixos-flakes-helper $out/libexec/nixos-flakes-helper
         install -d $out/share/polkit-1/actions
@@ -61,40 +85,43 @@ let
     let
       extra = extras.${crate.name} or { };
     in
-    pkgs.rustPlatform.buildRustPackage ({
-      pname = crate.name;
-      inherit version src cargoLock;
-      cargoBuildFlags = [
-        "-p"
-        crate.name
-      ];
-      cargoTestFlags = [
-        "-p"
-        crate.name
-      ];
-      nativeBuildInputs = [ pkgs.makeWrapper ] ++ (extra.nativeBuildInputs or [ ]);
-      nativeCheckInputs = [ pkgs.git ];
-      preCheck = ''
-        export HOME=$TMPDIR
-        git config --global user.email test@example.org
-        git config --global user.name test
-        git config --global init.defaultBranch main
-      '';
-      postInstall = extra.postInstall or "";
-      postFixup = (extra.postFixup or "") + ''
-        for bin in $out/bin/*; do
-          wrapProgram "$bin" \
-            --suffix PATH : ${runtimePath}:${systemPath} ${extra.wrapArgs or ""}
-        done
-      '';
-      meta = {
-        inherit (crate) description;
-        homepage = cargoToml.workspace.package.repository;
-        license = lib.licenses.gpl3Plus;
-        mainProgram = lib.head crate.bins;
-        platforms = lib.platforms.linux;
-      };
-    });
+    pkgs.rustPlatform.buildRustPackage (
+      {
+        pname = crate.name;
+        inherit version src cargoLock;
+        cargoBuildFlags = [
+          "-p"
+          crate.name
+        ];
+        cargoTestFlags = [
+          "-p"
+          crate.name
+        ];
+        nativeBuildInputs = [ pkgs.makeWrapper ] ++ (extra.nativeBuildInputs or [ ]);
+        nativeCheckInputs = [ pkgs.git ];
+        preCheck = ''
+          export HOME=$TMPDIR
+          git config --global user.email test@example.org
+          git config --global user.name test
+          git config --global init.defaultBranch main
+        '';
+        postInstall = extra.postInstall or "";
+        postFixup = (extra.postFixup or "") + ''
+          for bin in $out/bin/*; do
+            wrapProgram "$bin" \
+              --suffix PATH : ${runtimePath}:${systemPath} ${extra.wrapArgs or ""}
+          done
+        '';
+        meta = {
+          inherit (crate) description;
+          homepage = cargoToml.workspace.package.repository;
+          license = lib.licenses.gpl3Plus;
+          mainProgram = lib.head crate.bins;
+          platforms = lib.platforms.linux;
+        };
+      }
+      // lib.optionalAttrs (extra ? desktopItems) { inherit (extra) desktopItems; }
+    );
 
   tools = lib.listToAttrs (map (c: lib.nameValuePair c.name (mkTool c)) discovery.tools);
 

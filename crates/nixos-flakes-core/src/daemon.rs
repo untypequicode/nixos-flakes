@@ -1,9 +1,10 @@
 //! Contrat entre le démon `nixos-flakes daemon`, la mise à niveau automatique et les clients.
 //!
 //! - Fichier d'état écrit par `nixos-flakes upgrade` (minuteur utilisateur) : [`UpgradeRecord`], lu par le démon.
-//! - Interface D-Bus de session exposée par le démon : constantes [`BUS_NAME`], [`OBJECT_PATH`],
-//!   [`INTERFACE`], état sérialisé en JSON ([`DaemonStatus`]) et mandataire [`DaemonProxy`]
-//!   pour les clients (GUI). Voir `docs/ARCHITECTURE.md`.
+//! - Nom de bus de session réclamé par le démon pour garantir l'instance unique ([`BUS_NAME`]) ;
+//!   D-Bus ne sert plus qu'à cela et à l'icône d'état (voir `docs/adr/0001-*`).
+//! - État global du démon ([`DaemonStatus`]), renvoyé par `GET /api/status` et l'événement SSE
+//!   `status` du tableau de bord. Voir `docs/ARCHITECTURE.md`.
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,6 @@ use std::path::{Path, PathBuf};
 
 /// Nom de bus de session réclamé par le démon (instance unique).
 pub const BUS_NAME: &str = "io.github.untypequicode.NixosFlakes";
-/// Chemin de l'objet D-Bus du démon.
-pub const OBJECT_PATH: &str = "/io/github/untypequicode/NixosFlakes";
-/// Nom de l'interface D-Bus du démon.
-pub const INTERFACE: &str = "io.github.untypequicode.NixosFlakes.Daemon";
 
 /// Variable d'environnement qui remplace le chemin du fichier d'état.
 pub const STATUS_FILE_ENV: &str = "NIXOS_FLAKES_STATUS_FILE";
@@ -110,7 +107,7 @@ pub enum StateKind {
     Error,
 }
 
-/// État exposé par le démon (JSON renvoyé par `GetStatus` et porté par `StatusChanged`).
+/// État global exposé par le démon (`GET /api/status`, événement SSE `status`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub state: StateKind,
@@ -172,31 +169,15 @@ impl DaemonStatus {
         }
     }
 
-    /// Sérialise en JSON (format du fil D-Bus).
+    /// Sérialise en JSON.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
     }
 
-    /// Désérialise depuis le JSON du fil D-Bus.
+    /// Désérialise depuis du JSON.
     pub fn from_json(s: &str) -> Result<Self> {
         serde_json::from_str(s).map_err(|e| Error::Config(format!("état du démon : {e}")))
     }
-}
-
-/// Mandataire D-Bus (asynchrone) vers le démon, pour la GUI et les autres clients.
-#[zbus::proxy(
-    interface = "io.github.untypequicode.NixosFlakes.Daemon",
-    default_service = "io.github.untypequicode.NixosFlakes",
-    default_path = "/io/github/untypequicode/NixosFlakes"
-)]
-pub trait Daemon {
-    /// État courant, JSON de [`DaemonStatus`].
-    fn get_status(&self) -> zbus::Result<String>;
-    /// Demande une vérification immédiate (retourne sans l'attendre).
-    fn check_now(&self) -> zbus::Result<()>;
-    /// Émis à chaque changement d'état ; le paramètre est le JSON de [`DaemonStatus`].
-    #[zbus(signal)]
-    fn status_changed(&self, status: String) -> zbus::Result<()>;
 }
 
 #[cfg(test)]

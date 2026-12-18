@@ -37,6 +37,7 @@ let
   systemDefaults = ''
     system_repo = ${builtins.toJSON cfg.flakePath}
     helper = ${builtins.toJSON helperPath}
+    dashboard_port = ${toString cfg.dashboard.port}
   ''
   + lib.optionalString (cfg.flakeAttr != null) ''
     system_attr = ${builtins.toJSON cfg.flakeAttr}
@@ -210,6 +211,30 @@ in
       };
     };
 
+    dashboard = {
+      port = mkOption {
+        type = types.port;
+        default = 7319;
+        example = 7400;
+        description = ''
+          Port du tableau de bord, servi par le démon sur `127.0.0.1` seulement (jamais sur le
+          réseau). Écrit dans `/etc/nixos-flakes/config.toml` (`dashboard_port`) ; une valeur
+          `dashboard_port` de la configuration utilisateur prime. Changer de port demande de
+          redémarrer le démon.
+        '';
+      };
+
+      package = mkOption {
+        type = types.nullOr types.package;
+        default = null;
+        description = ''
+          Interface web construite (SPA statique) servie par le démon, exportée dans
+          `NIXOS_FLAKES_DASHBOARD_DIR`. `null` : le démon sert une page indiquant que le
+          tableau de bord n'est pas installé (l'API reste disponible pour la CLI).
+        '';
+      };
+    };
+
     githubTokenFile = mkOption {
       type = types.nullOr absPath;
       default = null;
@@ -264,15 +289,21 @@ in
           # Réservé à l'utilisateur configuré ; les autres sessions ne le lancent pas.
           ConditionUser = cfg.user;
         };
-        # Binaires externes (git, nix, notify-send) résolus via PATH.
+        # Binaires externes (git, nix, notify-send, xdg-open, systemctl) résolus via PATH.
         path = [
           pkgs.git
           config.nix.package
           pkgs.libnotify
+          pkgs.xdg-utils
+          config.systemd.package
         ];
-        environment = lib.optionalAttrs (cfg.githubTokenFile != null) {
-          NIXOS_FLAKES_GITHUB_TOKEN_FILE = cfg.githubTokenFile;
-        };
+        environment =
+          lib.optionalAttrs (cfg.githubTokenFile != null) {
+            NIXOS_FLAKES_GITHUB_TOKEN_FILE = cfg.githubTokenFile;
+          }
+          // lib.optionalAttrs (cfg.dashboard.package != null) {
+            NIXOS_FLAKES_DASHBOARD_DIR = "${cfg.dashboard.package}";
+          };
         serviceConfig = {
           ExecStart = "${lib.getExe cfg.package} daemon";
           Restart = "on-failure";

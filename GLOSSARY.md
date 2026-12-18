@@ -103,3 +103,7 @@ _Avoid_: Sync (seul), pull (seul)
 **Icône d'état**:
 Icône de la zone de notification dont la couleur reflète l'état des mises à jour.
 _Avoid_: Tray, indicateur
+
+**Job**:
+Opération longue (vérification, mise à jour, application, mise à niveau, nettoyage…) possédée et exécutée par le démon, avec son état, sa progression et son journal ; la CLI et le tableau de bord ne font que la lancer et la suivre.
+_Avoid_: Tâche, task, opération en cours (seul)

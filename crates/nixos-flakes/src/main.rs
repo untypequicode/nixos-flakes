@@ -1,11 +1,13 @@
 //! CLI `nixos-flakes` : gestion des flakes Nix de la machine.
 
 mod cli;
+mod client;
 mod commands;
 mod daemon;
 mod dbus;
 mod doctor;
 mod failure;
+mod open;
 mod pkg;
 mod report;
 mod ui;

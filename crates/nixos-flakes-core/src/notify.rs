@@ -50,9 +50,47 @@ pub fn desktop(title: &str, body: &str, critical: bool) {
     );
 }
 
+/// Durée maximale d'attente d'un clic sur le bouton d'une notification.
+const ACTION_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// Clé de l'action « Ouvrir » transmise à `notify-send --action`.
+const ACTION_KEY: &str = "open";
+
+/// Arguments de `notify-send` avec un bouton d'action (`--wait` : attend la fermeture).
+fn action_args(title: &str, body: &str, critical: bool, label: &str) -> Vec<String> {
+    let urgency = if critical { "critical" } else { "normal" };
+    vec![
+        "-a".into(),
+        "nixos-flakes".into(),
+        "-u".into(),
+        urgency.into(),
+        format!("--action={ACTION_KEY}={label}"),
+        "--wait".into(),
+        "--".into(),
+        title.into(),
+        body.into(),
+    ]
+}
+
+/// Notification avec un bouton `label` ; bloque jusqu'à sa fermeture (au plus 30 min) et
+/// renvoie vrai si le bouton a été cliqué. Si `notify-send` ne connaît pas `--action`
+/// (libnotify ancien), envoie une notification simple et renvoie faux.
+pub fn desktop_with_action(title: &str, body: &str, critical: bool, label: &str) -> bool {
+    let args = action_args(title, body, critical, label);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match proc::output_timeout("notify-send", &refs, None, &[], ACTION_WAIT) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim() == ACTION_KEY,
+        Ok(_) => {
+            desktop(title, body, critical);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{args, has_new_updates, updates_text};
+    use super::{action_args, args, has_new_updates, updates_text};
     use crate::lock::InputChange;
 
     fn change(name: &str, rev: &str) -> InputChange {
@@ -87,6 +125,14 @@ mod tests {
     fn urgency_follows_flag() {
         assert_eq!(args("t", "b", true)[3], "critical");
         assert_eq!(args("t", "b", false)[3], "normal");
+    }
+
+    #[test]
+    fn action_arguments() {
+        let a = action_args("-t", "b", true, "Ouvrir");
+        assert!(a.contains(&"--action=open=Ouvrir".to_string()));
+        assert!(a.contains(&"--wait".to_string()));
+        assert_eq!(&a[a.len() - 3..], ["--", "-t", "b"]);
     }
 
     #[test]

@@ -1,22 +1,25 @@
 //! Exécution des sous-commandes et mise en forme de leur sortie.
 
 use crate::cli::{ApplyMode, Cli, Command, PkgCommand, PrivOpts};
+use crate::client::{self, Client};
+use crate::doctor;
 use crate::failure::{Failure, EXIT_CANCELLED, EXIT_UPDATES};
 use crate::report::{self, DaemonJson, RepoJson, ScanJson, StatusJson};
 use crate::ui::{self, format_table, format_table_styled, info, progress, Style};
-use crate::{dbus, doctor};
 use nixos_flakes_core::config::{self, Config, Role, SYSTEM_REPO_HINT};
 use nixos_flakes_core::daemon::{self as daemon_api, UpgradeOutcomeKind, UpgradeRecord};
 use nixos_flakes_core::error::Error as CoreError;
 use nixos_flakes_core::generations;
 use nixos_flakes_core::git::{self, GitState};
 use nixos_flakes_core::helper::{self, CleanPolicy, Done, Mode, Target, Verb};
+use nixos_flakes_core::jobs::{JobSnapshot, JobState};
 use nixos_flakes_core::lock::InputChange;
 use nixos_flakes_core::nix::{self, Privilege, UpdateReport};
 use nixos_flakes_core::scan;
 use nixos_flakes_core::status::{self, RepoStatus};
 use nixos_flakes_core::upgrade::{self, UpgradeOutcome};
 use nixos_flakes_core::{notify, waybar};
+use serde_json::json;
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -79,13 +82,15 @@ pub fn run(cli: Cli) -> CmdResult {
             path,
             waybar: _,
             exit_code,
-        } => check(&config, path.as_deref(), exit_code),
+            local,
+        } => check(&config, path.as_deref(), exit_code, local),
         Command::Update {
             path,
             commit,
             inputs,
             dry_run,
-        } => update(&config, path.as_deref(), commit, &inputs, dry_run),
+            local,
+        } => update(&config, path.as_deref(), commit, &inputs, dry_run, local),
         Command::Apply { mode, priv_opts } => apply(&config, mode, priv_opts),
         Command::Rollback { priv_opts } => rollback(priv_opts),
         Command::Generations { json } => generations_cmd(json),
@@ -107,6 +112,9 @@ pub fn run(cli: Cli) -> CmdResult {
         Command::Ignore { path } => set_role(&mut config, &config_path, &path, Role::Ignored),
         Command::SetSystem { path, attr } => {
             set_system(&mut config, &config_path, &path, attr.as_deref())
+        }
+        Command::Open { job, page } => {
+            crate::open::open_cmd(&config, job.as_deref(), page.as_deref())
         }
         Command::Daemon | Command::Doctor | Command::Completions { .. } => {
             unreachable!("traité plus haut")
@@ -325,8 +333,130 @@ fn scan_cmd(config: &Config, json: bool) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
-fn check(config: &Config, path: Option<&Path>, exit_code: bool) -> CmdResult {
+// ---------------------------------------------------------------------------
+// Délégation au démon
+// ---------------------------------------------------------------------------
+
+/// Issue d'une tentative de délégation.
+enum Delegated {
+    /// Démon injoignable (ou dépôt qu'il ne connaît pas) : exécution locale.
+    Unavailable,
+    /// Job exécuté par le démon (terminé).
+    Done(Box<JobSnapshot>),
+}
+
+/// Fait exécuter `spec` par le démon s'il répond, en affichant son journal au fil de l'eau.
+fn delegate(spec: serde_json::Value) -> Result<Delegated, Failure> {
+    let Some(client) = Client::connect() else {
+        return Ok(Delegated::Unavailable);
+    };
+    let job = match client.create_job(&spec) {
+        Ok(j) => j,
+        // Dépôt hors de la liste du démon (chemin arbitraire) : exécution locale.
+        Err(e) if e.status == Some(404) => return Ok(Delegated::Unavailable),
+        Err(e) => return Err(e.into()),
+    };
+    progress(&format!(
+        "Exécuté par le démon (job {}, visible dans le tableau de bord) ; Ctrl-C détache sans interrompre.",
+        job.id
+    ));
+    let done = client.follow_job(&job.id, &mut |l| progress(l))?;
+    Ok(Delegated::Done(Box::new(done)))
+}
+
+/// Traduit l'issue d'un job délégué (code de sortie, message, piste).
+fn job_result(done: &JobSnapshot) -> CmdResult {
+    match done.state {
+        JobState::Succeeded => {
+            if let Some(s) = &done.summary {
+                info(&format!("{} : {s}.", done.label));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        JobState::Cancelled => {
+            println!("Annulé : {}.", done.label);
+            Ok(ExitCode::from(client::exit_code(done.state)))
+        }
+        _ => {
+            let f = Failure::new(done.error.clone().unwrap_or_else(|| "échec".into()));
+            Err(match &done.piste {
+                Some(p) => f.with_hint(p.clone()),
+                None => f,
+            })
+        }
+    }
+}
+
+/// Délégation d'une opération privilégiée, sauf `--local` ou `--sudo` (sudo demande un
+/// terminal : exécution locale). `None` : exécuter localement.
+fn via_daemon(opts: PrivOpts, spec: serde_json::Value) -> Result<Option<CmdResult>, Failure> {
+    if opts.local || opts.sudo {
+        return Ok(None);
+    }
+    Ok(match delegate(spec)? {
+        Delegated::Done(done) => Some(job_result(&done)),
+        Delegated::Unavailable => None,
+    })
+}
+
+/// Changement d'input relu depuis le JSON de l'API.
+#[derive(serde::Deserialize)]
+struct ChangeIn {
+    name: String,
+    old_rev: Option<String>,
+    new_rev: Option<String>,
+    old_date: Option<i64>,
+    new_date: Option<i64>,
+}
+
+impl From<ChangeIn> for InputChange {
+    fn from(c: ChangeIn) -> Self {
+        InputChange {
+            name: c.name,
+            old_rev: c.old_rev,
+            new_rev: c.new_rev,
+            old_date: c.old_date,
+            new_date: c.new_date,
+        }
+    }
+}
+
+/// Identifiant API d'un dépôt donné par chemin (canonique).
+fn repo_ref(repo: &Path) -> String {
+    nixos_flakes_core::status::repo_id(repo)
+}
+
+fn check(config: &Config, path: Option<&Path>, exit_code: bool, local: bool) -> CmdResult {
     let repo = resolve_repo(config, path)?;
+    if !local {
+        if let Delegated::Done(done) =
+            delegate(json!({ "kind": "check", "repo": repo_ref(&repo) }))?
+        {
+            if done.state != JobState::Succeeded {
+                return job_result(&done);
+            }
+            let updates = done
+                .result
+                .as_ref()
+                .and_then(|r| r["repos"][0]["updates"].as_array().cloned())
+                .unwrap_or_default();
+            println!("Dépôt : {}", repo.display());
+            if updates.is_empty() {
+                println!("Aucune mise à jour en attente.");
+            } else {
+                println!("{} input(s) à mettre à jour :", updates.len());
+                for u in &updates {
+                    if let Ok(c) = serde_json::from_value::<ChangeIn>(u.clone()) {
+                        println!("  {}", change_line(&c.into()));
+                    }
+                }
+            }
+            if exit_code && !updates.is_empty() {
+                return Ok(ExitCode::from(EXIT_UPDATES));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     let report = nix::check(&repo)?;
     println!("Dépôt : {}", repo.display());
     if report.changes.is_empty() {
@@ -349,10 +479,22 @@ fn update(
     commit: bool,
     inputs: &[String],
     dry_run: bool,
+    local: bool,
 ) -> CmdResult {
     let repo = resolve_repo(config, path)?;
     if dry_run {
         return update_dry_run(&repo, inputs, commit);
+    }
+    if !local {
+        let spec = json!({
+            "kind": "update",
+            "repo": repo_ref(&repo),
+            "inputs": inputs,
+            "commit": commit,
+        });
+        if let Delegated::Done(done) = delegate(spec)? {
+            return job_result(&done);
+        }
     }
     let report = nix::update_inputs(&repo, inputs, &mut stream_to_stderr)?;
     print_summary(&repo, &report);
@@ -470,6 +612,9 @@ fn apply(config: &Config, mode: ApplyMode, opts: PrivOpts) -> CmdResult {
     ) {
         return Ok(cancelled());
     }
+    if let Some(r) = via_daemon(opts, json!({ "kind": "apply", "mode": mode.as_str() }))? {
+        return r;
+    }
     // Pas de mise à jour concurrente du dépôt pendant la construction.
     let _lock = nixos_flakes_core::repo_lock::acquire(&target.repo)?;
     run_helper(
@@ -484,6 +629,9 @@ fn rollback(opts: PrivOpts) -> CmdResult {
     if !confirm_action(opts.yes, "Revenir à la génération précédente ?") {
         return Ok(cancelled());
     }
+    if let Some(r) = via_daemon(opts, json!({ "kind": "rollback" }))? {
+        return r;
+    }
     run_helper(Verb::Rollback, opts, "Génération précédente réactivée.")
 }
 
@@ -497,6 +645,9 @@ fn switch_to(n: u32, opts: PrivOpts) -> CmdResult {
     }
     if !confirm_action(opts.yes, &format!("Activer la génération {n} ?")) {
         return Ok(cancelled());
+    }
+    if let Some(r) = via_daemon(opts, json!({ "kind": "switch_to", "generation": n }))? {
+        return r;
     }
     run_helper(Verb::SwitchTo(n), opts, &format!("Génération {n} activée."))
 }
@@ -521,6 +672,13 @@ fn clean(keep: Option<u32>, older_than: Option<u32>, opts: PrivOpts) -> CmdResul
         "Supprimer ces générations puis nettoyer le store ?",
     ) {
         return Ok(cancelled());
+    }
+    let spec = match policy {
+        CleanPolicy::Keep(n) => json!({ "kind": "clean", "keep": n }),
+        CleanPolicy::OlderThan(d) => json!({ "kind": "clean", "older_than_days": d }),
+    };
+    if let Some(r) = via_daemon(opts, spec)? {
+        return r;
     }
     run_helper(Verb::Clean(policy), opts, "Nettoyage terminé.")
 }
@@ -630,6 +788,11 @@ fn upgrade_cmd(config: &Config, notify_desktop: bool, opts: PrivOpts) -> CmdResu
         return Ok(cancelled());
     }
 
+    // Démon joignable : il exécute la mise à niveau (progression visible dans le tableau de bord),
+    // écrit lui-même le fichier d'état et envoie la notification de fin.
+    if let Some(r) = via_daemon(opts, json!({ "kind": "upgrade" }))? {
+        return r;
+    }
     match upgrade::upgrade(&target.repo, privilege(opts), &mut stream_to_stderr) {
         Ok(UpgradeOutcome::AlreadyUpToDate) => {
             write_record(UpgradeOutcomeKind::UpToDate, "tout est à jour".into());
@@ -764,7 +927,7 @@ fn status_cmd(config: &Config, config_path: &Path, path: Option<&Path>, json: bo
         .iter()
         .map(|(p, role)| status::status(p, *role, false))
         .collect();
-    let daemon = dbus::query_daemon();
+    let daemon = client::daemon_status();
     let last_upgrade =
         daemon_api::status_file_path().and_then(|p| daemon_api::read_upgrade_record(&p));
 

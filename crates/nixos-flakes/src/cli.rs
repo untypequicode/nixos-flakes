@@ -94,6 +94,9 @@ pub enum Command {
         /// Sort avec le code 10 si des mises à jour sont disponibles (0 sinon).
         #[arg(long)]
         exit_code: bool,
+        /// Exécute ici au lieu de déléguer au démon.
+        #[arg(long)]
+        local: bool,
     },
     /// Met à jour les verrous (flake.lock) d'un dépôt.
     Update {
@@ -108,6 +111,9 @@ pub enum Command {
         /// Montre ce qui changerait sans rien écrire (simulation).
         #[arg(long)]
         dry_run: bool,
+        /// Exécute ici au lieu de déléguer au démon.
+        #[arg(long)]
+        local: bool,
     },
     /// Applique la configuration du dépôt système à la machine (assistant privilégié).
     Apply {
@@ -181,8 +187,18 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Démon de session : icône d'état, vérifications et interface D-Bus (instance unique).
+    /// Démon de session : icône d'état, jobs, tableau de bord (HTTP local) et vérifications
+    /// (instance unique).
     Daemon,
+    /// Ouvre le tableau de bord dans le navigateur (démarre le démon si besoin).
+    Open {
+        /// Ouvre la page de ce job.
+        #[arg(long, value_name = "ID", conflicts_with = "page")]
+        job: Option<String>,
+        /// Page du tableau de bord (ex. /generations).
+        #[arg(long, value_name = "CHEMIN")]
+        page: Option<String>,
+    },
     /// Marque un dépôt comme suivi.
     Track {
         /// Dossier du dépôt flake.
@@ -219,9 +235,12 @@ pub struct PrivOpts {
     /// Ne demande pas de confirmation (la question n'est posée que sur un terminal).
     #[arg(long, short = 'y')]
     pub yes: bool,
-    /// Élève les privilèges avec sudo au lieu de pkexec.
+    /// Élève les privilèges avec sudo au lieu de pkexec (exécution locale, sans le démon).
     #[arg(long)]
     pub sudo: bool,
+    /// Exécute ici au lieu de déléguer au démon (le tableau de bord ne voit pas l'opération).
+    #[arg(long)]
+    pub local: bool,
 }
 
 /// Mode d'activation de `apply`.
@@ -341,7 +360,8 @@ mod tests {
             Command::Check {
                 path: Some(PathBuf::from("/srv/nixos")),
                 waybar: true,
-                exit_code: false
+                exit_code: false,
+                local: false
             }
         );
     }
@@ -354,7 +374,8 @@ mod tests {
                 path: None,
                 commit: false,
                 inputs: vec![],
-                dry_run: false
+                dry_run: false,
+                local: false
             }
         );
         assert_eq!(
@@ -383,7 +404,8 @@ mod tests {
                 path: Some(PathBuf::from("/srv/nixos")),
                 commit: false,
                 inputs: vec!["nixpkgs".into(), "home".into()],
-                dry_run: false
+                dry_run: false,
+                local: false
             }
         );
     }
@@ -397,7 +419,8 @@ mod tests {
                 notify: true,
                 priv_opts: PrivOpts {
                     yes: false,
-                    sudo: true
+                    sudo: true,
+                    local: false
                 }
             }
         );
@@ -414,7 +437,8 @@ mod tests {
                 mode: ApplyMode::Boot,
                 priv_opts: PrivOpts {
                     yes: true,
-                    sudo: false
+                    sudo: false,
+                    local: false
                 }
             }
         );
@@ -545,6 +569,33 @@ mod tests {
         let q = parse(&["-q", "list"]).unwrap();
         assert!(q.quiet);
         assert!(parse(&["list", "--quiet"]).unwrap().quiet);
+    }
+
+    #[test]
+    fn open_and_local_flags() {
+        assert_eq!(
+            parse(&["open", "--job", "1-2"]).unwrap().command,
+            Command::Open {
+                job: Some("1-2".into()),
+                page: None
+            }
+        );
+        assert!(parse(&["open", "--job", "1", "--page", "/x"]).is_err());
+        assert!(matches!(
+            parse(&["apply", "--local"]).unwrap().command,
+            Command::Apply {
+                priv_opts: PrivOpts { local: true, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["update", "--local"]).unwrap().command,
+            Command::Update { local: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["check", "--local"]).unwrap().command,
+            Command::Check { local: true, .. }
+        ));
     }
 
     #[test]

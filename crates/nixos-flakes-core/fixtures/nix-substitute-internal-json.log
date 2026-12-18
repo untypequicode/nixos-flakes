@@ -1,0 +1,16 @@
+@nix {"action":"start","id":10,"level":0,"parent":0,"text":"","type":102}
+@nix {"action":"start","id":11,"level":0,"parent":0,"text":"","type":104}
+@nix {"action":"start","id":12,"level":0,"parent":0,"text":"","type":103}
+@nix {"action":"result","fields":[0,0,0,0],"id":11,"type":105}
+@nix {"action":"result","fields":[0,5,0,0],"id":12,"type":105}
+@nix {"action":"start","fields":["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-firefox-121.0","https://cache.nixos.org"],"id":13,"level":4,"parent":0,"text":"copying path '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-firefox-121.0' from 'https://cache.nixos.org'","type":100}
+@nix {"action":"result","fields":[0,5,1,0],"id":12,"type":105}
+@nix {"action":"stop","id":13}
+@nix {"action":"result","fields":[3,5,1,0],"id":12,"type":105}
+pas une ligne nix
+@nix {pas du json
+@nix {"action":"result","fields":[0,2,0,0],"id":11,"type":105}
+@nix {"action":"start","fields":["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-laptop-25.11.drv","",1,1],"id":14,"level":3,"parent":0,"text":"building '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-laptop-25.11.drv'","type":105}
+@nix {"action":"result","fields":["installPhase"],"id":14,"type":104}
+@nix {"action":"result","fields":[5,5,0,0],"id":12,"type":105}
+@nix {"action":"result","fields":[1,2,1,0],"id":11,"type":105}
