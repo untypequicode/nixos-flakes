@@ -69,15 +69,31 @@ Zone de la barre où l'outil affiche son icône d'état.
 _Avoid_: Tray, systray
 
 **Droits système**:
-Élévation de privilèges demandée uniquement pour l'application du système et le retour arrière.
+Élévation de privilèges demandée uniquement pour l'application, le retour arrière, le changement de génération et le nettoyage.
 _Avoid_: Sudo, root
 
 **Démon**:
-Unique processus de fond de la session ; il héberge l'icône d'état et sert d'interlocuteur à l'interface graphique.
+Unique processus de fond de la session ; il héberge l'icône d'état, possède les opérations en cours et sert le tableau de bord.
 _Avoid_: Service (seul), tray (seul), agent
 
+**Tableau de bord**:
+Interface web servie par le démon sur la machine locale et ouverte dans le navigateur ; c'est la seule interface graphique de l'outil.
+_Avoid_: App, GUI, site, dashboard, interface graphique
+
+**Assistant privilégié**:
+Programme lancé avec les droits système pour une seule action choisie dans une liste fermée ; il retrouve lui-même le dépôt système et ne reçoit jamais de commande arbitraire.
+_Avoid_: Helper, service root, pkexec
+
+**Génération**:
+État du système produit par une application, que l'on peut lister, comparer, réactiver ou supprimer.
+_Avoid_: Version, snapshot, build
+
+**Nettoyage**:
+Suppression d'anciennes générations puis du contenu du store devenu inutile, sans jamais toucher à la génération active ni à celle du démarrage.
+_Avoid_: GC (seul), purge
+
 **autoUpgrade**:
-Travail périodique exécuté en root qui effectue la mise à niveau automatique du dépôt système.
+Travail périodique de la session qui effectue la mise à niveau automatique : la mise à jour en utilisateur, puis l'application par l'assistant privilégié.
 _Avoid_: Cron, tâche planifiée
 
 **Synchroniser**:
