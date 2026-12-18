@@ -6,3 +6,7 @@ Les droits système passent par un assistant privilégié : le binaire du store,
 
 - **pkexec avec l'action générique** (l'ancien modèle et celui de mandara) : mot de passe à chaque fois, et impossible d'autoriser une seule action.
 - **Service root permanent sur le bus système** : un processus root resterait toujours en mémoire et sa surface d'attaque serait plus grande, ce qui va contre l'objectif de légèreté.
+
+## Consequences
+
+Le dépôt système est modifiable par `user`, et l'action `apply switch` lui est accordée sans mot de passe : tout processus lancé sous ce compte peut donc obtenir les droits root sans qu'on le remarque, en modifiant la configuration puis en l'appliquant. C'est accepté, puisque cet utilisateur est déjà administrateur (wheel) de sa machine. La règle n'existe que si `interval` est défini. La règle polkit vérifie `program` et `command_line` (voir `pkexec(1)`) ; l'assistant refuse tout autre découpage des arguments.

@@ -28,9 +28,15 @@ let
     && ownerHome != ""
     && lib.hasPrefix "${lib.removeSuffix "/" ownerHome}/" cfg.systemRepo.path;
 
-  # Défauts système lus par la CLI, le démon et l'interface (mêmes clés que le config.toml utilisateur).
+  # Assistant privilégié du paquet (non enveloppé) et son action polkit.
+  helperPath = "${cfg.package}/libexec/nixos-flakes-helper";
+  polkitAction = "io.github.untypequicode.nixos-flakes.helper";
+
+  # Défauts système lus par la CLI, le démon et l'assistant privilégié (mêmes clés que le config.toml
+  # utilisateur, plus `helper`).
   systemDefaults = ''
     system_repo = ${builtins.toJSON cfg.flakePath}
+    helper = ${builtins.toJSON helperPath}
   ''
   + lib.optionalString (cfg.flakeAttr != null) ''
     system_attr = ${builtins.toJSON cfg.flakeAttr}
@@ -128,8 +134,12 @@ in
       default = null;
       example = "04:00";
       description = ''
-        Fréquence (format `systemd.time`) de la mise à niveau automatique du dépôt système
-        (service root + minuteur). `null` : pas de mise à niveau automatique.
+        Fréquence (format `systemd.time`) de la mise à niveau automatique du dépôt système :
+        minuteur **utilisateur** (`Persistent`, sans linger) qui lance `nixos-flakes upgrade --notify`
+        dans la session de `user` (obligatoire) ; la mise à jour tourne en utilisateur et seule
+        l'application passe par l'assistant privilégié, autorisé sans mot de passe pour `user` par
+        une règle polkit. Elle ne s'exécute que lorsqu'une session est ouverte et se rattrape à
+        l'ouverture suivante. `null` : pas de mise à niveau automatique.
       '';
     };
 
@@ -140,8 +150,10 @@ in
       description = ''
         Chemin absolu du dépôt système (dépôt flake de la configuration NixOS). Il peut se
         trouver n'importe où, par exemple dans le dossier personnel de `user` ou sous `/srv`.
-        Il est écrit dans `/etc/nixos-flakes/config.toml`, lu par la CLI, le démon et l'interface
-        comme défaut système (une valeur choisie par l'utilisateur dans sa configuration prime).
+        Il est écrit dans `/etc/nixos-flakes/config.toml`, lu par la CLI et le démon
+        comme défaut système (une valeur choisie par l'utilisateur dans sa configuration prime pour
+        la mise à jour) ; l'assistant privilégié applique toujours ce chemin. Son propriétaire doit
+        pouvoir y créer des fichiers (voir `systemRepo.owner`).
         Si le flake est dans un sous-dossier d'un dépôt git qui appartient à un autre
         utilisateur que root, ajoutez aussi la racine du dépôt à `programs.git.config.safe.directory`.
       '';
@@ -153,8 +165,8 @@ in
       example = "laptop";
       description = ''
         Nom de la configuration `nixosConfigurations.<nom>` à appliquer. `null` : le nom
-        d'hôte de la machine (comportement de `nixos-rebuild`). Transmis à la mise à niveau
-        automatique (`--attr`) et écrit dans `/etc/nixos-flakes/config.toml`.
+        d'hôte de la machine (comportement de `nixos-rebuild`). Écrit dans
+        `/etc/nixos-flakes/config.toml`, où l'assistant privilégié le lit.
       '';
     };
 
@@ -164,10 +176,10 @@ in
       example = "alice";
       description = ''
         Utilisateur de la machine. Le démon (service utilisateur) n'est lancé que pour lui.
-        La mise à niveau automatique reste lancée en root (nécessaire à l'application), mais
-        `flake.lock` est rendu à cet utilisateur après chaque exécution et git accepte le dépôt
-        malgré son propriétaire différent, pour que `flake.lock` ne reste pas la propriété de root.
-        `null` : le démon peut être lancé pour tout utilisateur, et tout reste à root.
+        La mise à niveau automatique (minuteur utilisateur) s'exécute dans sa session et la règle
+        polkit l'autorise, lui seul, à lancer `apply switch` de l'assistant privilégié sans mot de
+        passe. Obligatoire quand `interval` est défini.
+        `null` : le démon peut être lancé pour tout utilisateur.
       '';
     };
 
@@ -210,8 +222,8 @@ in
         et la mise à niveau l'utilisent en lecture seule.
         Le type est `str` et non `path` pour qu'un chemin d'exécution ne soit pas copié dans
         le store : le contenu du fichier n'est jamais écrit dans la configuration Nix.
-        Le fichier doit être lisible par chaque utilisateur concerné ; pour le service
-        de mise à niveau (root), root doit pouvoir le lire.
+        Le fichier doit être lisible par chaque utilisateur concerné (la mise à niveau
+        automatique tourne en `user`).
         `null` : jeton géré depuis l'interface (`~/.config/nixos-flakes/github-token`).
         Remarque : `/etc/nix/access-tokens.conf` (ligne `extra-access-tokens = github.com=JETON`),
         souvent en root 600, n'est pas lisible par `nix` lancé en utilisateur : son jeton est alors
@@ -227,7 +239,12 @@ in
   config = lib.mkMerge [
     (lib.mkIf (cfg.enable || cfg.interval != null) {
       # Dépôt système par défaut de la machine : l'emplacement n'est pas figé à /etc/nixos.
+      # Fichier root (lien vers le store) : seule source de l'assistant privilégié.
       environment.etc."nixos-flakes/config.toml".text = systemDefaults;
+      # Le paquet dans le profil système lie sa politique polkit
+      # (/run/current-system/sw/share/polkit-1/actions) ; pkexec vient de polkit.
+      environment.systemPackages = [ cfg.package ];
+      security.polkit.enable = true;
     })
 
     (lib.mkIf cfg.enable {
@@ -268,56 +285,37 @@ in
     })
 
     (lib.mkIf (cfg.interval != null) {
-      environment.systemPackages = [ cfg.package ];
-
-      systemd.services.nixos-flakes-upgrade = {
+      # Mise à niveau automatique : minuteur UTILISATEUR (la mise à jour tourne avec l'agent SSH et
+      # le jeton de l'utilisateur) ; seule l'application passe par l'assistant privilégié, autorisé
+      # sans mot de passe par la règle polkit ci-dessous. Sans linger : elle ne s'exécute que
+      # dans une session ouverte et se rattrape à l'ouverture suivante (`Persistent`).
+      systemd.user.services.nixos-flakes-upgrade = {
         description = "Mise à niveau automatique du système NixOS via flakes";
-        after = [ "network-online.target" ];
-        wants = [ "network-online.target" ];
-        # Ne jamais redémarrer le service en plein `switch` (il se tuerait lui-même).
+        # Ne jamais redémarrer le service en plein `switch`.
         restartIfChanged = false;
-        # Les binaires externes (git, nix, nixos-rebuild, notify-send) sont résolus via PATH.
+        unitConfig = lib.optionalAttrs (cfg.user != null) {
+          ConditionUser = cfg.user;
+        };
+        # Binaires externes (git, nix, notify-send) résolus via PATH ; pkexec via /run/wrappers/bin.
         path = [
           pkgs.git
           config.nix.package
-          config.system.build.nixos-rebuild
           pkgs.libnotify
         ];
-        environment = {
-          # root lit un dépôt qui peut appartenir à l'utilisateur : git l'accepte (chemin exact).
-          GIT_CONFIG_COUNT = "1";
-          GIT_CONFIG_KEY_0 = "safe.directory";
-          GIT_CONFIG_VALUE_0 = cfg.flakePath;
-        }
-        // lib.optionalAttrs (cfg.githubTokenFile != null) {
+        environment = lib.optionalAttrs (cfg.githubTokenFile != null) {
           NIXOS_FLAKES_GITHUB_TOKEN_FILE = cfg.githubTokenFile;
         };
         serviceConfig = {
           Type = "oneshot";
           # Reconstruction longue possible, mais pas indéfinie.
           TimeoutStartSec = "6h";
-          # Travail de fond. Aucun bac à sable : le service doit pouvoir tout faire.
           Nice = 10;
           IOSchedulingClass = "idle";
-          ExecStart =
-            "${lib.getExe cfg.package} upgrade --notify"
-            + lib.optionalString (cfg.flakeAttr != null) " --attr ${lib.escapeShellArg cfg.flakeAttr}"
-            + " ${lib.escapeShellArg cfg.flakePath}";
-          # /var/lib/nixos-flakes/status.json : état de la dernière exécution, lu par le démon
-          # de session (d'où le dossier lisible par tous).
-          StateDirectory = "nixos-flakes";
-          StateDirectoryMode = "0755";
-        }
-        // lib.optionalAttrs (cfg.user != null) {
-          # `+` : exécuté avec tous les privilèges, même après un échec ou un kill de l'upgrade
-          # (le garde de propriétaire de nixos-flakes ne tourne alors pas). `flake.lock` est dans un
-          # dépôt que l'utilisateur contrôle : `find` (sans suivre de lien) ne retient que le
-          # fichier régulier, et `chown -h` ne suit jamais un lien. Un lien symbolique est ignoré.
-          ExecStopPost = "-+${pkgs.findutils}/bin/find ${lib.escapeShellArg "${cfg.flakePath}/flake.lock"} -maxdepth 0 -type f -exec ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user} {} +";
+          ExecStart = "${lib.getExe cfg.package} upgrade --notify";
         };
       };
 
-      systemd.timers.nixos-flakes-upgrade = {
+      systemd.user.timers.nixos-flakes-upgrade = {
         description = "Minuteur de la mise à niveau automatique NixOS";
         wantedBy = [ "timers.target" ];
         timerConfig = {
@@ -325,18 +323,36 @@ in
           Persistent = true;
         };
       };
+
+      # `apply switch` de l'assistant privilégié, sans mot de passe, pour `user` seulement. pkexec
+      # fournit `program` (chemin réel) et `command_line` (argv joint par des espaces, chemin tel
+      # que passé à pkexec) ; l'assistant refuse tout autre découpage des arguments. Tout le reste
+      # retombe sur `auth_admin_keep` (politique du paquet).
+      security.polkit.extraConfig = lib.mkIf (cfg.user != null) ''
+        // nixos-flakes : mise à niveau automatique sans mot de passe.
+        polkit.addRule(function(action, subject) {
+          if (action.id == ${builtins.toJSON polkitAction} &&
+              subject.user == ${builtins.toJSON cfg.user} &&
+              action.lookup("program") == ${builtins.toJSON helperPath} &&
+              action.lookup("command_line") == ${builtins.toJSON "${helperPath} apply switch"}) {
+            return polkit.Result.YES;
+          }
+        });
+      '';
     })
 
     (lib.mkIf (cfg.systemRepo.owner != null && !repoOwnedByOwner) {
       # Chemin absent (pas encore créé) : systemd-tmpfiles ignore silencieusement la ligne.
       systemd.tmpfiles.rules = [
         # `A+` : ACL récursive (X = exécution sur les dossiers seulement) ; `d:` = ACL par défaut
-        # héritée par les nouveaux fichiers.
-        "A+ ${cfg.systemRepo.path} - - - - u:${cfg.systemRepo.owner}:rwX,d:u:${cfg.systemRepo.owner}:rwX"
+        # héritée par les nouveaux fichiers ; `m::rwX` : sans masque suffisant (par exemple `r-x`
+        # hérité de /etc), l'ACL nommée serait inopérante et le propriétaire ne pourrait pas créer
+        # de fichier à la racine du dépôt (écriture de flake.lock par renommage).
+        "A+ ${cfg.systemRepo.path} - - - - u:${cfg.systemRepo.owner}:rwX,m::rwX,d:u:${cfg.systemRepo.owner}:rwX,d:m::rwX"
       ];
     })
 
-    # root (service de mise à niveau) et les outils lisent un dépôt qui n'est pas à lui : git et
+    # root (assistant privilégié) et les outils lisent un dépôt qui n'est pas à eux : git et
     # nix (libgit2, qui lit /etc/gitconfig) doivent l'accepter malgré le propriétaire différent.
     (lib.mkIf (cfg.systemRepo.owner != null || cfg.user != null) {
       programs.git = {
@@ -353,6 +369,10 @@ in
 
     {
       assertions = [
+        {
+          assertion = cfg.interval == null || cfg.user != null;
+          message = "services.nixos-flakes.interval est défini mais services.nixos-flakes.user ne l'est pas : la mise à niveau automatique est un minuteur utilisateur, indiquez l'utilisateur qui l'exécute (par exemple services.nixos-flakes.user = \"alice\";).";
+        }
         {
           assertion = cfg.user == null || hasUser cfg.user;
           message = "services.nixos-flakes.user = \"${toString cfg.user}\" n'existe pas dans users.users.";

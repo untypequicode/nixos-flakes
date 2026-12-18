@@ -29,11 +29,9 @@ pub enum Error {
     /// Un programme a dépassé son délai maximal et a été tué.
     #[error("délai dépassé après {secs} s : {command}")]
     Timeout { command: String, secs: u64 },
-    /// `nixos-rebuild switch` a dépassé son délai : un processus orphelin peut encore tourner.
-    #[error(
-        "l'application (nixos-rebuild switch) a dépassé {secs} s et a été interrompue ; un processus orphelin peut encore tourner. Ni flake.lock ni la génération n'ont été restaurés (pas de retour arrière automatique)"
-    )]
-    ApplyTimedOut { secs: u64 },
+    /// Échec de l'assistant privilégié (message destiné à l'utilisateur).
+    #[error("assistant privilégié : {0}")]
+    Helper(String),
     /// Le verrou du dépôt est tenu par une autre opération.
     #[error("une autre opération nixos-flakes est en cours sur ce dépôt")]
     RepoBusy,

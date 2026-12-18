@@ -1,19 +1,18 @@
-//! Mise à jour et application via `nix` et `nixos-rebuild`.
+//! Mise à jour via `nix` (l'application passe par l'assistant privilégié, voir `helper`).
 
 use crate::error::{Error, Result};
 use crate::lock::{self, InputChange, LockedInput};
 use crate::proc;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-/// Résultat d'une ise à jour (réelle ou simulée).
+/// Résultat d'une mise à jour (réelle ou simulée).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateReport {
     pub repo: PathBuf,
     pub changes: Vec<InputChange>,
 }
 
-/// Méthode d'élévation de privilèges pour `nixos-rebuild`.
+/// Méthode d'élévation de privilèges (assistant privilégié, écriture de fichiers root).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Privilege {
     Pkexec,
@@ -263,17 +262,6 @@ fn run_privileged(privilege: Privilege, args: &[&str], out: &mut dyn FnMut(&str)
     proc::run(&cmd[0], &rest, None, out)
 }
 
-/// Délai de `nixos-rebuild switch` et `--rollback` : 6 h, aligné sur `TimeoutStartSec` du
-/// module NixOS. Une reconstruction légitime peut être très longue, et tuer le parent laisserait
-/// un `switch` orphelin. `NIXOS_FLAKES_TIMEOUT_SECS` ne s'y applique volontairement PAS.
-pub(crate) const SWITCH_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
-
-fn run_switch(privilege: Privilege, args: &[&str], out: &mut dyn FnMut(&str)) -> Result<()> {
-    let cmd = privileged(privilege, crate::fsutil::is_root(), args);
-    let rest: Vec<&str> = cmd[1..].iter().map(String::as_str).collect();
-    proc::run_env_timeout(&cmd[0], &rest, None, &[], SWITCH_TIMEOUT, out)
-}
-
 /// Copie `src` sur `dest` avec élévation de privilèges (`cp` : propriétaire et droits
 /// d'un `dest` existant conservés). Sert à écrire sous un dossier appartenant à root.
 pub fn install_file(
@@ -299,57 +287,6 @@ fi
 mv -f -- "$tmp" "$2"
 trap - EXIT"#;
     run_privileged(privilege, &["sh", "-c", script, "sh", &s, &d], out)
-}
-
-/// Référence de flake pour `nixos-rebuild` : `<repo>` ou `<repo>#<attr>`.
-pub fn flake_ref(repo: &Path, attr: Option<&str>) -> String {
-    match attr {
-        Some(a) => format!("{}#{a}", repo.display()),
-        None => repo.to_string_lossy().into_owned(),
-    }
-}
-
-/// Arguments de `nixos-rebuild switch` pour `repo` (et `attr` s'il est défini).
-pub(crate) fn switch_args(repo: &Path, attr: Option<&str>) -> Result<Vec<String>> {
-    crate::config::validate_repo_path(repo)?;
-    if let Some(a) = attr {
-        crate::config::validate_attr(a)?;
-    }
-    Ok(vec![
-        "nixos-rebuild".into(),
-        "switch".into(),
-        "--flake".into(),
-        flake_ref(repo, attr),
-    ])
-}
-
-/// `nixos-rebuild switch --flake <repo>[#<attr>]` avec élévation de privilèges.
-pub fn apply(
-    repo: &Path,
-    attr: Option<&str>,
-    privilege: Privilege,
-    out: &mut dyn FnMut(&str),
-) -> Result<()> {
-    // Une seule opération modifiante à la fois par dépôt.
-    let _lock = crate::repo_lock::acquire(repo)?;
-    apply_unlocked(repo, attr, privilege, out)
-}
-
-/// Comme `apply`, sans prendre le verrou du dépôt (l'appelant le tient déjà).
-pub(crate) fn apply_unlocked(
-    repo: &Path,
-    attr: Option<&str>,
-    privilege: Privilege,
-    out: &mut dyn FnMut(&str),
-) -> Result<()> {
-    let args = switch_args(repo, attr)?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_switch(privilege, &args, out)
-}
-
-/// `nixos-rebuild switch --rollback` avec élévation de privilèges.
-pub fn rollback(privilege: Privilege, out: &mut dyn FnMut(&str)) -> Result<()> {
-    run_switch(privilege, &["nixos-rebuild", "switch", "--rollback"], out)
 }
 
 #[cfg(test)]
@@ -690,30 +627,6 @@ esac
         let l = list_inputs(d.path()).unwrap();
         assert_eq!(l[0].name, "a");
         assert_eq!(l[0].short_rev.as_deref(), Some("1234567"));
-    }
-
-    #[test]
-    fn switch_args_rejects_ref_metacharacters() {
-        assert!(switch_args(Path::new("/srv/a#b"), None).is_err());
-        assert!(switch_args(Path::new("/srv/a?x=1"), Some("h")).is_err());
-    }
-
-    #[test]
-    fn switch_args_with_and_without_attr() {
-        let repo = Path::new("/home/u/ma config");
-        assert_eq!(
-            switch_args(repo, None).unwrap(),
-            ["nixos-rebuild", "switch", "--flake", "/home/u/ma config"]
-        );
-        assert_eq!(
-            switch_args(repo, Some("laptop")).unwrap()[3],
-            "/home/u/ma config#laptop"
-        );
-        assert!(switch_args(repo, Some("a b;rm")).is_err());
-        assert_eq!(
-            flake_ref(Path::new("/srv/nixos"), Some("h")),
-            "/srv/nixos#h"
-        );
     }
 
     #[test]

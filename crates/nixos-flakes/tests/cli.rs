@@ -39,6 +39,10 @@ fn help_lists_subcommands() -> TestResult {
         "update",
         "apply",
         "upgrade",
+        "rollback",
+        "generations",
+        "switch-to",
+        "clean",
         "set-system",
     ] {
         expect(stdout.contains(sub), format!("« {sub} » absent de l'aide"))?;
@@ -290,8 +294,7 @@ fn busy_repo_exits_four_with_hint() -> TestResult {
     let out = run(&[
         "--config",
         &config.to_string_lossy(),
-        "apply",
-        "--yes",
+        "update",
         &repo.to_string_lossy(),
     ])
     .map_err(|e| e.to_string())?;
@@ -589,19 +592,14 @@ fn fake_bin(dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Service root sans HOME ni XDG (unité systemd) : l'absence de configuration utilisateur ne doit
-/// pas faire échouer les commandes en lecture (`upgrade`, `status`, `check`, `list`).
+/// pas faire échouer les commandes en lecture (`status`, `check`, `list`).
 #[test]
 fn read_commands_work_without_home_or_xdg() -> TestResult {
     let dir = work_dir("nohome").map_err(|e| e.to_string())?;
     let repo = flake_dir(&dir, "depot")?;
     let bin = fake_bin(&dir)?;
     let repo_s = repo.to_string_lossy().into_owned();
-    let cases: [&[&str]; 4] = [
-        &["upgrade", "--yes", &repo_s],
-        &["status", &repo_s],
-        &["check", &repo_s],
-        &["list"],
-    ];
+    let cases: [&[&str]; 3] = [&["status", &repo_s], &["check", &repo_s], &["list"]];
     for args in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_nixos-flakes"))
             .args(args)
@@ -635,4 +633,28 @@ fn read_commands_work_without_home_or_xdg() -> TestResult {
         out.status.code() == Some(1) && stderr.contains("HOME"),
         stderr,
     )
+}
+
+/// L'assistant privilégié refuse de tourner sans les droits root (rien n'est lancé).
+#[test]
+fn helper_refuses_non_root() -> TestResult {
+    let out = Command::new(env!("CARGO_BIN_EXE_nixos-flakes-helper"))
+        .args(["apply", "switch"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if nixos_flakes_is_root() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    expect(
+        out.status.code() == Some(1),
+        format!("code 1 attendu : {stderr}"),
+    )?;
+    expect(stderr.contains("root"), &stderr)?;
+    expect(out.stdout.is_empty(), "aucune sortie de protocole")
+}
+
+fn nixos_flakes_is_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }

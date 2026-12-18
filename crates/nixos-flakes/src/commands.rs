@@ -1,6 +1,6 @@
 //! Exécution des sous-commandes et mise en forme de leur sortie.
 
-use crate::cli::{Cli, Command, PkgCommand};
+use crate::cli::{ApplyMode, Cli, Command, PkgCommand, PrivOpts};
 use crate::failure::{Failure, EXIT_CANCELLED, EXIT_UPDATES};
 use crate::report::{self, DaemonJson, RepoJson, ScanJson, StatusJson};
 use crate::ui::{self, format_table, format_table_styled, info, progress, Style};
@@ -8,7 +8,9 @@ use crate::{dbus, doctor};
 use nixos_flakes_core::config::{self, Config, Role, SYSTEM_REPO_HINT};
 use nixos_flakes_core::daemon::{self as daemon_api, UpgradeOutcomeKind, UpgradeRecord};
 use nixos_flakes_core::error::Error as CoreError;
+use nixos_flakes_core::generations;
 use nixos_flakes_core::git::{self, GitState};
+use nixos_flakes_core::helper::{self, CleanPolicy, Done, Mode, Target, Verb};
 use nixos_flakes_core::lock::InputChange;
 use nixos_flakes_core::nix::{self, Privilege, UpdateReport};
 use nixos_flakes_core::scan;
@@ -84,14 +86,19 @@ pub fn run(cli: Cli) -> CmdResult {
             inputs,
             dry_run,
         } => update(&config, path.as_deref(), commit, &inputs, dry_run),
-        Command::Apply { path, attr, yes } => apply(&config, path.as_deref(), attr.as_deref(), yes),
-        Command::Upgrade {
-            path,
-            attr,
-            notify,
-            sudo,
-            yes,
-        } => upgrade_cmd(&config, path.as_deref(), attr.as_deref(), notify, sudo, yes),
+        Command::Apply { mode, priv_opts } => apply(&config, mode, priv_opts),
+        Command::Rollback { priv_opts } => rollback(priv_opts),
+        Command::Generations { json } => generations_cmd(json),
+        Command::SwitchTo {
+            generation,
+            priv_opts,
+        } => switch_to(generation, priv_opts),
+        Command::Clean {
+            keep,
+            older_than,
+            priv_opts,
+        } => clean(keep, older_than, priv_opts),
+        Command::Upgrade { notify, priv_opts } => upgrade_cmd(&config, notify, priv_opts),
         Command::Status { path, json } => status_cmd(&config, &config_path, path.as_deref(), json),
         Command::Sync { path, check } => sync_cmd(&config, path.as_deref(), check),
         Command::Pkg { command } => crate::pkg::run(command, &config),
@@ -144,22 +151,6 @@ pub(crate) fn resolve_repo(config: &Config, path: Option<&Path>) -> Result<PathB
             .map(|r| r.path)
             .ok_or_else(no_system_repo),
     }
-}
-
-/// Attribut `nixosConfigurations` à utiliser : celui demandé, sinon celui du
-/// dépôt système (seulement si `repo` est ce dépôt), sinon aucun (nom d'hôte).
-pub(crate) fn resolve_attr(
-    config: &Config,
-    repo: &Path,
-    requested: Option<&str>,
-) -> Option<String> {
-    if let Some(a) = requested {
-        return Some(a.to_string());
-    }
-    if config.role(repo) == Role::System {
-        return config.system_repo_resolved().and_then(|r| r.attr);
-    }
-    None
 }
 
 /// Affiche un objet sérialisable en JSON indenté.
@@ -405,24 +396,190 @@ fn update_dry_run(repo: &Path, inputs: &[String], commit: bool) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
-fn apply(config: &Config, path: Option<&Path>, attr: Option<&str>, yes: bool) -> CmdResult {
-    let repo = resolve_repo(config, path)?;
-    let attr = resolve_attr(config, &repo, attr);
-    warn_if_not_system(config, &repo);
-    let target = nix::flake_ref(&repo, attr.as_deref());
-    if !confirm_action(yes, &format!("Appliquer la configuration de {target} ?")) {
+fn privilege(opts: PrivOpts) -> Privilege {
+    if opts.sudo {
+        Privilege::Sudo
+    } else {
+        Privilege::Pkexec
+    }
+}
+
+/// Cible de l'assistant privilégié (dépôt système et configuration retenus par la machine).
+fn helper_target() -> Result<Target, Failure> {
+    helper::system_target().map_err(|e| {
+        Failure::new(format!("dépôt système de la machine : {e}")).with_hint(
+            "l'assistant privilégié applique toujours le dépôt de `services.nixos-flakes.flakePath` (/etc/nixos-flakes/config.toml) ; définissez-le dans la configuration NixOS puis reconstruisez.",
+        )
+    })
+}
+
+/// Avertit si le dépôt système de l'utilisateur n'est pas celui que l'assistant applique.
+fn warn_if_target_differs(config: &Config, target: &Target) {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if let Some(sys) = config.system_repo_resolved() {
+        if canon(&sys.path) != target.repo {
+            eprintln!(
+                "attention : votre dépôt système ({}) n'est pas celui que l'assistant privilégié applique ({}) ; seul ce dernier est utilisé.",
+                sys.path.display(),
+                target.repo.display()
+            );
+        }
+    }
+}
+
+/// Lance l'assistant privilégié pour `verb` et traduit son issue.
+fn run_helper(verb: Verb, opts: PrivOpts, success: &str) -> CmdResult {
+    match helper::run(&verb, privilege(opts), None, &mut stream_to_stderr)? {
+        Done::Ok => {
+            info(success);
+            Ok(ExitCode::SUCCESS)
+        }
+        Done::RolledBack(reason) => Err(Failure::new(format!(
+            "échec de l'activation ; la génération précédente a été réactivée.\n{reason}"
+        ))
+        .with_hint("corrigez la cause ci-dessus puis relancez ; « nixos-flakes generations » montre la génération active.")),
+        Done::Cancelled => {
+            println!("Annulé : la construction a été interrompue, le système est inchangé.");
+            Ok(ExitCode::from(EXIT_CANCELLED))
+        }
+        Done::Failed(reason) => Err(Failure::new(format!("échec : {reason}"))),
+    }
+}
+
+fn mode_of(mode: ApplyMode) -> Mode {
+    match mode {
+        ApplyMode::Switch => Mode::Switch,
+        ApplyMode::Boot => Mode::Boot,
+        ApplyMode::Test => Mode::Test,
+    }
+}
+
+/// `apply` : application du dépôt système par l'assistant privilégié.
+fn apply(config: &Config, mode: ApplyMode, opts: PrivOpts) -> CmdResult {
+    let mode = mode_of(mode);
+    let target = helper_target()?;
+    warn_if_target_differs(config, &target);
+    if !confirm_action(
+        opts.yes,
+        &format!(
+            "Appliquer ({}) la configuration « {} » de {} ?",
+            mode.as_str(),
+            target.attr,
+            target.repo.display()
+        ),
+    ) {
         return Ok(cancelled());
     }
-    nix::apply(
-        &repo,
-        attr.as_deref(),
-        Privilege::Pkexec,
-        &mut stream_to_stderr,
-    )?;
-    info(&format!(
-        "Configuration appliquée depuis {}.",
-        repo.display()
-    ));
+    // Pas de mise à jour concurrente du dépôt pendant la construction.
+    let _lock = nixos_flakes_core::repo_lock::acquire(&target.repo)?;
+    run_helper(
+        Verb::Apply(mode),
+        opts,
+        &format!("Configuration appliquée depuis {}.", target.repo.display()),
+    )
+}
+
+/// `rollback` : génération précédant l'active.
+fn rollback(opts: PrivOpts) -> CmdResult {
+    if !confirm_action(opts.yes, "Revenir à la génération précédente ?") {
+        return Ok(cancelled());
+    }
+    run_helper(Verb::Rollback, opts, "Génération précédente réactivée.")
+}
+
+/// `switch-to N`.
+fn switch_to(n: u32, opts: PrivOpts) -> CmdResult {
+    if let Ok(gens) = generations::list() {
+        if !gens.iter().any(|g| g.number == n) {
+            return Err(Failure::new(format!("la génération {n} n'existe pas"))
+                .with_hint("« nixos-flakes generations » liste les générations existantes."));
+        }
+    }
+    if !confirm_action(opts.yes, &format!("Activer la génération {n} ?")) {
+        return Ok(cancelled());
+    }
+    run_helper(Verb::SwitchTo(n), opts, &format!("Génération {n} activée."))
+}
+
+/// `clean` : aperçu (lecture seule) puis nettoyage par l'assistant privilégié.
+fn clean(keep: Option<u32>, older_than: Option<u32>, opts: PrivOpts) -> CmdResult {
+    let policy = match (keep, older_than) {
+        (Some(n), None) => CleanPolicy::Keep(n),
+        (None, Some(d)) => CleanPolicy::OlderThan(d),
+        _ => return Err(Failure::new("indiquez --keep ou --older-than").with_code(2)),
+    };
+    let gens = generations::list()?;
+    let del = generations::deletable(&gens, policy, daemon_api::now_unix());
+    if del.is_empty() {
+        info("Aucune génération à supprimer.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let list: Vec<String> = del.iter().map(u32::to_string).collect();
+    println!("Générations à supprimer : {}", list.join(", "));
+    if !confirm_action(
+        opts.yes,
+        "Supprimer ces générations puis nettoyer le store ?",
+    ) {
+        return Ok(cancelled());
+    }
+    run_helper(Verb::Clean(policy), opts, "Nettoyage terminé.")
+}
+
+/// Date UTC lisible (AAAA-MM-JJ HH:MM) d'un horodatage Unix.
+pub fn format_date(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    // Algorithme « civil from days » (H. Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+/// `generations` : liste lisible ou JSON.
+fn generations_cmd(json: bool) -> CmdResult {
+    let gens = generations::list()?;
+    if json {
+        return print_json(&gens);
+    }
+    if gens.is_empty() {
+        info("Aucune génération trouvée.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let rows: Vec<Vec<String>> = gens
+        .iter()
+        .rev()
+        .map(|g| {
+            let mut state = Vec::new();
+            if g.current {
+                state.push("active");
+            }
+            if g.booted {
+                state.push("démarrage");
+            }
+            vec![
+                g.number.to_string(),
+                format_date(g.date),
+                g.nixos_version.clone().unwrap_or_else(|| "?".into()),
+                g.kernel_version.clone().unwrap_or_else(|| "?".into()),
+                state.join(", "),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        format_table(&["N°", "Date (UTC)", "NixOS", "Noyau", "État"], &rows)
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -433,7 +590,12 @@ fn write_record(outcome: UpgradeOutcomeKind, message: String) {
         finished_at: daemon_api::now_unix(),
         message,
     };
-    let path = daemon_api::status_file_path();
+    let Some(path) = daemon_api::status_file_path() else {
+        eprintln!(
+            "attention : état de la mise à niveau non enregistré (ni XDG_STATE_HOME ni HOME)."
+        );
+        return;
+    };
     if let Err(e) = daemon_api::write_upgrade_record(&path, &record) {
         eprintln!(
             "attention : état de la mise à niveau non enregistré dans {} : {e}",
@@ -442,38 +604,33 @@ fn write_record(outcome: UpgradeOutcomeKind, message: String) {
     }
 }
 
-fn upgrade_cmd(
-    config: &Config,
-    path: Option<&Path>,
-    attr: Option<&str>,
-    notify_desktop: bool,
-    sudo: bool,
-    yes: bool,
-) -> CmdResult {
-    let repo = resolve_repo(config, path)?;
-    let attr = resolve_attr(config, &repo, attr);
-    warn_if_not_system(config, &repo);
-    let privilege = if sudo {
-        Privilege::Sudo
-    } else {
-        Privilege::Pkexec
-    };
-    if !confirm_action(
-        yes,
-        &format!(
-            "Mettre à niveau et appliquer {} ?",
-            nix::flake_ref(&repo, attr.as_deref())
-        ),
-    ) {
-        return Ok(cancelled());
-    }
+fn upgrade_cmd(config: &Config, notify_desktop: bool, opts: PrivOpts) -> CmdResult {
     let notify_failure = |body: &str| {
         if notify_desktop {
             notify::desktop("Mise à niveau automatique échouée", body, true);
         }
     };
+    let target = match helper_target() {
+        Ok(t) => t,
+        Err(f) => {
+            write_record(UpgradeOutcomeKind::Failed, f.message.clone());
+            notify_failure(&f.message);
+            return Err(f);
+        }
+    };
+    warn_if_target_differs(config, &target);
+    if !confirm_action(
+        opts.yes,
+        &format!(
+            "Mettre à niveau {} et appliquer la configuration « {} » ?",
+            target.repo.display(),
+            target.attr
+        ),
+    ) {
+        return Ok(cancelled());
+    }
 
-    match upgrade::upgrade(&repo, attr.as_deref(), privilege, &mut stream_to_stderr) {
+    match upgrade::upgrade(&target.repo, privilege(opts), &mut stream_to_stderr) {
         Ok(UpgradeOutcome::AlreadyUpToDate) => {
             write_record(UpgradeOutcomeKind::UpToDate, "tout est à jour".into());
             info("Tout est à jour.");
@@ -496,7 +653,7 @@ fn upgrade_cmd(
             write_record(UpgradeOutcomeKind::RolledBack, message.clone());
             notify_failure("Retour à la génération précédente effectué.");
             Err(Failure::new(message).with_hint(
-                "le flake.lock d'origine est restauré et la génération précédente réactivée ; corrigez la cause ci-dessus (sortie de nixos-rebuild) puis relancez.",
+                "le flake.lock d'origine est restauré et l'assistant privilégié a réactivé la génération précédente ; corrigez la cause ci-dessus puis relancez.",
             ))
         }
         Err(e) => {
@@ -608,7 +765,8 @@ fn status_cmd(config: &Config, config_path: &Path, path: Option<&Path>, json: bo
         .map(|(p, role)| status::status(p, *role, false))
         .collect();
     let daemon = dbus::query_daemon();
-    let last_upgrade = daemon_api::read_upgrade_record(&daemon_api::status_file_path());
+    let last_upgrade =
+        daemon_api::status_file_path().and_then(|p| daemon_api::read_upgrade_record(&p));
 
     if json {
         return print_json(&StatusJson {
@@ -699,15 +857,6 @@ fn status_cmd(config: &Config, config_path: &Path, path: Option<&Path>, json: bo
         None => println!("Dernière mise à niveau : inconnue"),
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn warn_if_not_system(config: &Config, repo: &Path) {
-    if config.role(repo) != Role::System {
-        eprintln!(
-            "attention : {} n'est pas le dépôt système ; seule la mise à jour du dépôt système est censée être appliquée.",
-            repo.display()
-        );
-    }
 }
 
 /// Affiche le résultat d'une mise à jour.
@@ -929,16 +1078,13 @@ mod tests {
             PathBuf::from("/x")
         );
         assert_eq!(resolve_repo(&config, None).unwrap(), PathBuf::from("/sys"));
-        // L'attribut du dépôt système ne s'applique qu'à ce dépôt ; `--attr` prime.
-        assert_eq!(
-            resolve_attr(&config, Path::new("/sys"), None).as_deref(),
-            Some("laptop")
-        );
-        assert_eq!(resolve_attr(&config, Path::new("/x"), None), None);
-        assert_eq!(
-            resolve_attr(&config, Path::new("/sys"), Some("a")).as_deref(),
-            Some("a")
-        );
+    }
+
+    #[test]
+    fn date_format_utc() {
+        assert_eq!(format_date(0), "1970-01-01 00:00");
+        assert_eq!(format_date(1_700_000_000), "2023-11-14 22:13");
+        assert_eq!(format_date(951_782_400), "2000-02-29 00:00");
     }
 
     #[test]

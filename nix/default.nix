@@ -34,13 +34,25 @@ let
   extras = {
     nixos-flakes = {
       nativeBuildInputs = [ pkgs.installShellFiles ];
+      # L'assistant privilégié va dans libexec, hors de bin et sans enveloppe : pkexec le lance
+      # avec un environnement propre et la politique polkit désigne son chemin exact.
+      postInstall = ''
+        mkdir -p $out/libexec
+        mv $out/bin/nixos-flakes-helper $out/libexec/nixos-flakes-helper
+        install -d $out/share/polkit-1/actions
+        substitute ${./nixos-flakes.policy.in} \
+          $out/share/polkit-1/actions/io.github.untypequicode.nixos-flakes.policy \
+          --subst-var-by helper $out/libexec/nixos-flakes-helper
+      ''
       # Complétions générées par le binaire lui-même (impossible en compilation croisée).
-      postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+      + lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
         installShellCompletion --cmd nixos-flakes \
           --bash <($out/bin/nixos-flakes completions bash) \
           --zsh <($out/bin/nixos-flakes completions zsh) \
           --fish <($out/bin/nixos-flakes completions fish)
       '';
+      # Repli quand /etc/nixos-flakes/config.toml ne donne pas `helper` : l'assistant du même paquet.
+      wrapArgs = "--set-default NIXOS_FLAKES_HELPER $out/libexec/nixos-flakes-helper";
     };
   };
 
@@ -72,7 +84,7 @@ let
       postFixup = (extra.postFixup or "") + ''
         for bin in $out/bin/*; do
           wrapProgram "$bin" \
-            --suffix PATH : ${runtimePath}:${systemPath}
+            --suffix PATH : ${runtimePath}:${systemPath} ${extra.wrapArgs or ""}
         done
       '';
       meta = {

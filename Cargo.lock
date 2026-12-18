@@ -453,6 +453,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "ksni",
+ "libc",
  "nixos-flakes-core",
  "serde",
  "serde_json",

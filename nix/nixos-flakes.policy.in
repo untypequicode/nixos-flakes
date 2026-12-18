@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Action de l'assistant privilégié de nixos-flakes (généré par nix/default.nix). -->
+<policyconfig>
+  <vendor>nixos-flakes</vendor>
+  <vendor_url>https://github.com/untypequicode/nixos-flakes</vendor_url>
+  <action id="io.github.untypequicode.nixos-flakes.helper">
+    <description>Gérer la configuration système NixOS</description>
+    <message>L'authentification est nécessaire pour appliquer la configuration système, revenir à une génération ou nettoyer les anciennes générations.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@helper@</annotate>
+  </action>
+</policyconfig>

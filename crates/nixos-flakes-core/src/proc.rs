@@ -80,7 +80,7 @@ fn timeout_error(program: &str, args: &[&str], timeout: Duration) -> Error {
 /// Lance la commande ; réessaie quelques fois sur `ETXTBSY` : un exécutable
 /// tout juste écrit reste « occupé » tant qu'un fork concurrent (autre thread)
 /// garde une copie du descripteur d'écriture avant son exec.
-fn spawn_retry(cmd: &mut Command, program: &str) -> Result<Child> {
+pub(crate) fn spawn_retry(cmd: &mut Command, program: &str) -> Result<Child> {
     let mut tries = 0;
     loop {
         match cmd.spawn() {

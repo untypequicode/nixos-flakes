@@ -109,33 +109,54 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Applique la configuration d'un dépôt à la machine (nixos-rebuild switch).
+    /// Applique la configuration du dépôt système à la machine (assistant privilégié).
     Apply {
-        /// Dépôt à appliquer (défaut : dépôt système).
-        path: Option<PathBuf>,
-        /// Configuration `nixosConfigurations.<NOM>` à appliquer (défaut : attribut enregistré, sinon nom d'hôte).
-        #[arg(long, value_name = "NOM")]
-        attr: Option<String>,
-        /// Ne demande pas de confirmation (la question n'est posée que sur un terminal).
-        #[arg(long, short = 'y')]
-        yes: bool,
+        /// Mode d'activation : switch (immédiat et au démarrage), boot (au prochain démarrage), test (immédiat seulement).
+        #[arg(long, value_enum, default_value_t = ApplyMode::Switch)]
+        mode: ApplyMode,
+        #[command(flatten)]
+        priv_opts: PrivOpts,
     },
-    /// Mise à niveau automatique : mise à jour, application, retour arrière en cas d'échec.
+    /// Revient à la génération précédant la génération active.
+    Rollback {
+        #[command(flatten)]
+        priv_opts: PrivOpts,
+    },
+    /// Liste les générations du système.
+    Generations {
+        /// Sortie JSON (tableau de générations).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Active une génération existante du système.
+    SwitchTo {
+        /// Numéro de la génération (voir « generations »).
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        generation: u32,
+        #[command(flatten)]
+        priv_opts: PrivOpts,
+    },
+    /// Nettoyage : supprime d'anciennes générations puis le contenu inutile du store
+    /// (jamais la génération active ni celle du démarrage).
+    #[command(group(clap::ArgGroup::new("politique").required(true).args(["keep", "older_than"])))]
+    Clean {
+        /// Garde les N générations les plus récentes (1 à 100), en plus de l'active et de celle du démarrage.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100))]
+        keep: Option<u32>,
+        /// Supprime les générations plus vieilles que J jours (1 à 3650).
+        #[arg(long, value_name = "J", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        older_than: Option<u32>,
+        #[command(flatten)]
+        priv_opts: PrivOpts,
+    },
+    /// Mise à niveau automatique : mise à jour du dépôt système puis application ; en cas
+    /// d'échec, flake.lock est restauré (et l'assistant revient à la génération précédente).
     Upgrade {
-        /// Dépôt à mettre à niveau (défaut : dépôt système).
-        path: Option<PathBuf>,
-        /// Configuration `nixosConfigurations.<NOM>` à appliquer (défaut : attribut enregistré, sinon nom d'hôte).
-        #[arg(long, value_name = "NOM")]
-        attr: Option<String>,
         /// Envoie une notification de bureau.
         #[arg(long)]
         notify: bool,
-        /// Élève les privilèges avec sudo au lieu de pkexec.
-        #[arg(long)]
-        sudo: bool,
-        /// Ne demande pas de confirmation (la question n'est posée que sur un terminal).
-        #[arg(long, short = 'y')]
-        yes: bool,
+        #[command(flatten)]
+        priv_opts: PrivOpts,
     },
     /// Résumé : dépôts suivis, état git, mises à jour connues, démon, dernière mise à niveau.
     Status {
@@ -190,6 +211,25 @@ pub enum Command {
         #[arg(long, value_name = "NOM")]
         attr: Option<String>,
     },
+}
+
+/// Options des commandes qui demandent les droits système (assistant privilégié).
+#[derive(Debug, Args, PartialEq, Eq, Default, Clone, Copy)]
+pub struct PrivOpts {
+    /// Ne demande pas de confirmation (la question n'est posée que sur un terminal).
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Élève les privilèges avec sudo au lieu de pkexec.
+    #[arg(long)]
+    pub sudo: bool,
+}
+
+/// Mode d'activation de `apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ApplyMode {
+    Switch,
+    Boot,
+    Test,
 }
 
 /// Options communes aux commandes qui modifient un Fichier de config.
@@ -320,9 +360,8 @@ mod tests {
         assert_eq!(
             parse(&["apply"]).unwrap().command,
             Command::Apply {
-                path: None,
-                attr: None,
-                yes: false
+                mode: ApplyMode::Switch,
+                priv_opts: PrivOpts::default()
             }
         );
     }
@@ -355,13 +394,71 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Upgrade {
-                path: None,
-                attr: None,
                 notify: true,
-                sudo: true,
-                yes: false
+                priv_opts: PrivOpts {
+                    yes: false,
+                    sudo: true
+                }
             }
         );
+        // Le dépôt et l'attribut sont ceux de l'assistant privilégié : plus d'argument.
+        assert!(parse(&["upgrade", "/srv/nixos"]).is_err());
+        assert!(parse(&["upgrade", "--attr", "x"]).is_err());
+    }
+
+    #[test]
+    fn privileged_commands() {
+        assert_eq!(
+            parse(&["apply", "--mode", "boot", "-y"]).unwrap().command,
+            Command::Apply {
+                mode: ApplyMode::Boot,
+                priv_opts: PrivOpts {
+                    yes: true,
+                    sudo: false
+                }
+            }
+        );
+        assert!(parse(&["apply", "--mode", "dry-activate"]).is_err());
+        assert!(parse(&["apply", "/srv/nixos"]).is_err());
+        assert!(matches!(
+            parse(&["rollback", "--sudo"]).unwrap().command,
+            Command::Rollback {
+                priv_opts: PrivOpts { sudo: true, .. }
+            }
+        ));
+        assert_eq!(
+            parse(&["generations", "--json"]).unwrap().command,
+            Command::Generations { json: true }
+        );
+        assert!(matches!(
+            parse(&["switch-to", "12"]).unwrap().command,
+            Command::SwitchTo { generation: 12, .. }
+        ));
+        assert!(parse(&["switch-to", "0"]).is_err());
+        assert!(parse(&["switch-to", "x"]).is_err());
+        assert!(matches!(
+            parse(&["clean", "--keep", "5"]).unwrap().command,
+            Command::Clean {
+                keep: Some(5),
+                older_than: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["clean", "--older-than", "30", "-y"])
+                .unwrap()
+                .command,
+            Command::Clean {
+                keep: None,
+                older_than: Some(30),
+                ..
+            }
+        ));
+        assert!(parse(&["clean"]).is_err());
+        assert!(parse(&["clean", "--keep", "101"]).is_err());
+        assert!(parse(&["clean", "--keep", "0"]).is_err());
+        assert!(parse(&["clean", "--older-than", "3651"]).is_err());
+        assert!(parse(&["clean", "--keep", "2", "--older-than", "3"]).is_err());
     }
 
     #[test]
@@ -394,14 +491,6 @@ mod tests {
             Command::SetSystem {
                 path: PathBuf::from("~/nix"),
                 attr: Some("laptop".into())
-            }
-        );
-        assert_eq!(
-            parse(&["apply", "--attr", "x"]).unwrap().command,
-            Command::Apply {
-                path: None,
-                attr: Some("x".into()),
-                yes: false
             }
         );
     }
@@ -440,11 +529,17 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["apply", "-y"]).unwrap().command,
-            Command::Apply { yes: true, .. }
+            Command::Apply {
+                priv_opts: PrivOpts { yes: true, .. },
+                ..
+            }
         ));
         assert!(matches!(
             parse(&["upgrade", "--yes"]).unwrap().command,
-            Command::Upgrade { yes: true, .. }
+            Command::Upgrade {
+                priv_opts: PrivOpts { yes: true, .. },
+                ..
+            }
         ));
         assert!(parse(&["scan", "--json"]).is_ok());
         let q = parse(&["-q", "list"]).unwrap();

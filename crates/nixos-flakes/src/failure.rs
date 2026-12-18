@@ -75,17 +75,12 @@ impl From<CoreError> for Failure {
         match &e {
             CoreError::RepoBusy => Failure::new(e.to_string())
                 .with_hint(
-                    "attendez la fin de l'opération en cours (interface, démon ou minuteur systemd), puis relancez.",
+                    "attendez la fin de l'opération en cours (tableau de bord, démon ou minuteur systemd), puis relancez.",
                 )
                 .with_code(EXIT_BUSY),
             CoreError::Timeout { .. } => Failure::new(e.to_string())
                 .with_hint(
                     "vérifiez le réseau ; pour une opération légitimement longue, augmentez NIXOS_FLAKES_TIMEOUT_SECS (secondes).",
-                )
-                .with_code(EXIT_TIMEOUT),
-            CoreError::ApplyTimedOut { .. } => Failure::new(e.to_string())
-                .with_hint(
-                    "vérifiez l'état du système (processus nixos-rebuild, « nixos-rebuild list-generations ») avant de relancer ; flake.lock contient les nouvelles versions.",
                 )
                 .with_code(EXIT_TIMEOUT),
             CoreError::Spawn { source, program }

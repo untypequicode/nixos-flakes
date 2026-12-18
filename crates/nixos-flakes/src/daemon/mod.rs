@@ -1,7 +1,7 @@
 //! `nixos-flakes daemon` : processus unique de fond de la session.
 //!
 //! Il héberge l'icône d'état, surveille le fichier d'état écrit par la mise à niveau
-//! automatique (root), vérifie périodiquement les mises à jour, et expose son état sur
+//! automatique (minuteur utilisateur), vérifie périodiquement les mises à jour, et expose son état sur
 //! D-Bus (voir `nixos_flakes_core::daemon` et `docs/ARCHITECTURE.md`). L'instance est
 //! unique : il réclame le nom de bus de session et quitte si un autre démon le détient.
 
@@ -324,7 +324,7 @@ async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
 
     let status_path = api::status_file_path();
     let mut config = ConfigCache::new(config_path);
-    let mut last_file = mtime(&status_path);
+    let mut last_file = status_path.as_deref().and_then(mtime);
     let mut last_check: Option<Instant> = None;
     let mut check: Option<CheckSummary> = None;
     let mut known: Option<Pending> = None;
@@ -341,7 +341,7 @@ async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
             () = &mut stop => break,
         }
         tray.ensure().await;
-        let file = mtime(&status_path);
+        let file = status_path.as_deref().and_then(mtime);
         let file_changed = file != last_file;
         last_file = file;
         let cfg = config.get();
@@ -358,7 +358,7 @@ async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
             eprintln!("vérification précédente encore en cours : cycle ignoré.");
         }
         if !busy && (forced || file_changed || due) {
-            let upgrade = api::read_upgrade_record(&status_path);
+            let upgrade = status_path.as_deref().and_then(api::read_upgrade_record);
             publish(
                 &shared,
                 &iface,
@@ -415,7 +415,7 @@ async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
             }
             last_check = Some(Instant::now());
         }
-        let upgrade = api::read_upgrade_record(&status_path);
+        let upgrade = status_path.as_deref().and_then(api::read_upgrade_record);
         publish(
             &shared,
             &iface,
