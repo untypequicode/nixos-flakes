@@ -21,21 +21,6 @@ let
   cargoToml = builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"));
   version = cargoToml.workspace.package.version;
 
-  # Bibliothèques chargées dynamiquement (dlopen) par winit/wgpu/iced.
-  guiLibs = with pkgs; [
-    wayland
-    libxkbcommon
-    libGL
-    vulkan-loader
-    libx11
-    libxcursor
-    libxi
-    libxrandr
-    libxcb
-    fontconfig
-    freetype
-  ];
-
   # Binaires externes appelés par `nixos-flakes-core` via PATH.
   # (suffixe : ne masque pas les wrappers setuid / le système.)
   runtimePath = lib.makeBinPath [
@@ -57,38 +42,6 @@ let
           --fish <($out/bin/nixos-flakes completions fish)
       '';
     };
-    nixos-flakes-gui = {
-      buildInputs = guiLibs;
-      nativeBuildInputs = [
-        pkgs.patchelf
-        pkgs.copyDesktopItems
-      ];
-      desktopItems = [
-        (pkgs.makeDesktopItem {
-          name = "nixos-flakes-gui";
-          desktopName = "Gestion des flakes";
-          genericName = "Gestionnaire de flakes NixOS";
-          comment = "Mettre à jour et appliquer les flakes de la machine";
-          exec = "nixos-flakes-gui";
-          terminal = false;
-          categories = [
-            "System"
-            "Settings"
-          ];
-          icon = "nixos-flakes-gui";
-          startupWMClass = "nixos-flakes-gui";
-        })
-      ];
-      postInstall = ''
-        install -Dm644 crates/nixos-flakes-gui/assets/icons/nixos-flakes-gui.svg \
-          $out/share/icons/hicolor/scalable/apps/nixos-flakes-gui.svg
-      '';
-      postFixup = ''
-        for bin in $out/bin/*; do
-          patchelf --add-rpath ${lib.makeLibraryPath guiLibs} "$bin"
-        done
-      '';
-    };
   };
 
   mkTool =
@@ -96,44 +49,40 @@ let
     let
       extra = extras.${crate.name} or { };
     in
-    pkgs.rustPlatform.buildRustPackage (
-      {
-        pname = crate.name;
-        inherit version src cargoLock;
-        cargoBuildFlags = [
-          "-p"
-          crate.name
-        ];
-        cargoTestFlags = [
-          "-p"
-          crate.name
-        ];
-        nativeBuildInputs = [ pkgs.makeWrapper ] ++ (extra.nativeBuildInputs or [ ]);
-        buildInputs = extra.buildInputs or [ ];
-        nativeCheckInputs = [ pkgs.git ];
-        preCheck = ''
-          export HOME=$TMPDIR
-          git config --global user.email test@example.org
-          git config --global user.name test
-          git config --global init.defaultBranch main
-        '';
-        postInstall = extra.postInstall or "";
-        postFixup = (extra.postFixup or "") + ''
-          for bin in $out/bin/*; do
-            wrapProgram "$bin" \
-              --suffix PATH : ${runtimePath}:${systemPath}
-          done
-        '';
-        meta = {
-          inherit (crate) description;
-          homepage = cargoToml.workspace.package.repository;
-          license = lib.licenses.gpl3Plus;
-          mainProgram = lib.head crate.bins;
-          platforms = lib.platforms.linux;
-        };
-      }
-      // lib.optionalAttrs (extra ? desktopItems) { inherit (extra) desktopItems; }
-    );
+    pkgs.rustPlatform.buildRustPackage ({
+      pname = crate.name;
+      inherit version src cargoLock;
+      cargoBuildFlags = [
+        "-p"
+        crate.name
+      ];
+      cargoTestFlags = [
+        "-p"
+        crate.name
+      ];
+      nativeBuildInputs = [ pkgs.makeWrapper ] ++ (extra.nativeBuildInputs or [ ]);
+      nativeCheckInputs = [ pkgs.git ];
+      preCheck = ''
+        export HOME=$TMPDIR
+        git config --global user.email test@example.org
+        git config --global user.name test
+        git config --global init.defaultBranch main
+      '';
+      postInstall = extra.postInstall or "";
+      postFixup = (extra.postFixup or "") + ''
+        for bin in $out/bin/*; do
+          wrapProgram "$bin" \
+            --suffix PATH : ${runtimePath}:${systemPath}
+        done
+      '';
+      meta = {
+        inherit (crate) description;
+        homepage = cargoToml.workspace.package.repository;
+        license = lib.licenses.gpl3Plus;
+        mainProgram = lib.head crate.bins;
+        platforms = lib.platforms.linux;
+      };
+    });
 
   tools = lib.listToAttrs (map (c: lib.nameValuePair c.name (mkTool c)) discovery.tools);
 
@@ -156,7 +105,6 @@ let
       pname = "nixos-flakes-${name}";
       inherit version src cargoLock;
       nativeBuildInputs = extraInputs;
-      buildInputs = guiLibs;
       doCheck = false;
       dontCargoCheck = true;
       buildPhase = ''
@@ -174,7 +122,6 @@ let
     tests = pkgs.rustPlatform.buildRustPackage {
       pname = "nixos-flakes-tests";
       inherit version src cargoLock;
-      buildInputs = guiLibs;
       nativeCheckInputs = [ pkgs.git ];
       cargoBuildFlags = [ "--workspace" ];
       cargoTestFlags = [ "--workspace" ];
@@ -212,5 +159,4 @@ in
   inherit checks;
   # Pour l'overlay : seulement les outils, sans `default`.
   inherit tools;
-  inherit guiLibs;
 }

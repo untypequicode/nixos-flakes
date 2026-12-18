@@ -1,7 +1,7 @@
 //! Écriture sur disque et validation externe (seules parties avec E/S).
 
-use crate::error::{Error, Result};
-use crate::run::{command, output_with_timeout, RunError};
+use super::error::{Error, Result};
+use super::run::{command, output_with_timeout, RunError};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

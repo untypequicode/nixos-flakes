@@ -16,8 +16,6 @@ let
 
   hasUser = name: config.users.users ? ${name};
 
-  guiExe = lib.getExe' cfg.guiPackage "nixos-flakes-gui";
-
   # Le dépôt système est dans le dossier personnel de son propriétaire déclaré : il lui appartient
   # déjà, inutile d'y poser une ACL.
   ownerHome =
@@ -71,6 +69,19 @@ in
     (renamed [ "services" "nixos-flakes" "autoUpgrade" "flakePath" ] "flakePath")
     (renamed [ "services" "nixos-flakes" "autoUpgrade" "user" ] "user")
 
+    # Le tableau de bord est inclus dans le démon : ces options n'ont plus de raison d'être.
+    (lib.mkRemovedOptionModule [
+      "services"
+      "nixos-flakes"
+      "gui"
+      "enable"
+    ] "Le tableau de bord est désormais inclus dans le démon : supprimez cette option.")
+    (lib.mkRemovedOptionModule [
+      "services"
+      "nixos-flakes"
+      "guiPackage"
+    ] "Le tableau de bord est désormais inclus dans le démon : supprimez cette option.")
+
     # Anciens `enable` : acceptés avec un avertissement. `true` sans `interval` garde l'ancien
     # comportement (mise à niveau quotidienne).
     {
@@ -110,13 +121,6 @@ in
       default = self.packages.${system}.nixos-flakes;
       defaultText = lib.literalExpression "nixos-flakes.packages.\${system}.nixos-flakes";
       description = "Paquet de la CLI `nixos-flakes` (qui contient le démon).";
-    };
-
-    guiPackage = mkOption {
-      type = types.package;
-      default = self.packages.${system}.nixos-flakes-gui;
-      defaultText = lib.literalExpression "nixos-flakes.packages.\${system}.nixos-flakes-gui";
-      description = "Paquet de l'interface graphique `nixos-flakes-gui`.";
     };
 
     interval = mkOption {
@@ -174,7 +178,7 @@ in
         example = "alice";
         description = ''
           Utilisateur autorisé à écrire dans le dépôt système (`systemRepo.path`) sans
-          être root, par exemple pour que la GUI lance `nix flake update` et valide
+          être root, par exemple pour que le tableau de bord lance `nix flake update` et valide
           `flake.lock`. Quand le dépôt appartient à root (par exemple `/etc/nixos`), on accorde une
           ACL (lecture/écriture, héritée par les nouveaux fichiers) via systemd-tmpfiles,
           et git accepte ce dépôt (`safe.directory`, chemin exact, jamais `*`).
@@ -218,15 +222,10 @@ in
       '';
     };
 
-    gui = {
-      enable = mkEnableOption ''
-        l'interface graphique nixos-flakes-gui (nécessite `services.nixos-flakes.enable` : elle
-        se connecte au démon). L'entrée « Ouvrir l'interface » de l'icône d'état la lance'';
-    };
   };
 
   config = lib.mkMerge [
-    (lib.mkIf (cfg.enable || cfg.gui.enable || cfg.interval != null) {
+    (lib.mkIf (cfg.enable || cfg.interval != null) {
       # Dépôt système par défaut de la machine : l'emplacement n'est pas figé à /etc/nixos.
       environment.etc."nixos-flakes/config.toml".text = systemDefaults;
     })
@@ -258,30 +257,14 @@ in
           NIXOS_FLAKES_GITHUB_TOKEN_FILE = cfg.githubTokenFile;
         };
         serviceConfig = {
-          ExecStart = lib.concatStringsSep " " (
-            [
-              (lib.getExe cfg.package)
-              "daemon"
-            ]
-            ++ lib.optionals cfg.gui.enable [
-              "--gui-command"
-              (lib.escapeShellArg guiExe)
-            ]
-          );
+          ExecStart = "${lib.getExe cfg.package} daemon";
           Restart = "on-failure";
           # Si WAYLAND_DISPLAY ou le bus ne sont pas encore prêts, on retente un peu plus tard.
           RestartSec = 2;
           TimeoutStopSec = 10;
-          # Ni NoNewPrivileges ni filtre seccomp : le démon lance pkexec et la GUI.
+          # Ni NoNewPrivileges ni filtre seccomp : le démon lance pkexec.
         };
       };
-    })
-
-    (lib.mkIf cfg.gui.enable {
-      environment.systemPackages = [
-        cfg.package
-        cfg.guiPackage
-      ];
     })
 
     (lib.mkIf (cfg.interval != null) {
@@ -384,10 +367,6 @@ in
             || repoOwnedByOwner
             || builtins.match "[^[:space:],:]+" cfg.systemRepo.path != null;
           message = "services.nixos-flakes.systemRepo.path ne doit contenir ni espace, ni `:`, ni `,` quand une ACL est posée (règle systemd-tmpfiles/ACL ; hors du dossier personnel de systemRepo.owner).";
-        }
-        {
-          assertion = !cfg.gui.enable || cfg.enable;
-          message = "services.nixos-flakes.gui.enable nécessite services.nixos-flakes.enable (l'interface se connecte au démon).";
         }
       ];
     }

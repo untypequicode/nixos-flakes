@@ -60,8 +60,8 @@ pub fn run(cli: Cli) -> CmdResult {
     }
 
     // Démon : relit lui-même la configuration (celle de `--config`) à chaque vérification.
-    if let Command::Daemon { gui_command } = &cli.command {
-        return Ok(crate::daemon::run(gui_command.clone(), config_path)?);
+    if let Command::Daemon = &cli.command {
+        return Ok(crate::daemon::run(config_path)?);
     }
 
     // Diagnostic : la configuration illisible est un résultat, pas une erreur fatale.
@@ -101,7 +101,7 @@ pub fn run(cli: Cli) -> CmdResult {
         Command::SetSystem { path, attr } => {
             set_system(&mut config, &config_path, &path, attr.as_deref())
         }
-        Command::Daemon { .. } | Command::Doctor | Command::Completions { .. } => {
+        Command::Daemon | Command::Doctor | Command::Completions { .. } => {
             unreachable!("traité plus haut")
         }
     }

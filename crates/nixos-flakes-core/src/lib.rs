@@ -1,4 +1,4 @@
-//! Logique métier partagée entre la CLI et la GUI.
+//! Logique métier partagée entre la CLI et le démon.
 //!
 //! Tout est synchrone. Les commandes longues prennent un callback
 //! `&mut dyn FnMut(&str)` qui reçoit chaque ligne de sortie (stdout et stderr
@@ -12,6 +12,7 @@ pub mod git;
 pub mod icon;
 pub mod lock;
 pub mod nix;
+pub mod nixconf;
 pub mod notify;
 mod proc;
 pub mod repo_lock;

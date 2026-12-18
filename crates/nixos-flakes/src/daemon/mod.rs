@@ -5,7 +5,6 @@
 //! D-Bus (voir `nixos_flakes_core::daemon` et `docs/ARCHITECTURE.md`). L'instance est
 //! unique : il réclame le nom de bus de session et quitte si un autre démon le détient.
 
-mod cmdline;
 mod tray;
 
 use nixos_flakes_core::config::Config;
@@ -202,31 +201,26 @@ fn check_interval(config: &Result<Config, String>) -> Option<Duration> {
 
 /// Point d'entrée : bloque jusqu'à SIGTERM/SIGINT. `config_path` : fichier de configuration
 /// (option globale `--config`).
-pub fn run(gui_command: Option<String>, config_path: PathBuf) -> Result<ExitCode, String> {
+pub fn run(config_path: PathBuf) -> Result<ExitCode, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("runtime : {e}"))?;
-    runtime.block_on(serve(
-        gui_command.filter(|c| !c.trim().is_empty()),
-        config_path,
-    ))
+    runtime.block_on(serve(config_path))
 }
 
 /// Icône d'état avec relance temporisée (échec du démarrage ou chute de l'hôte).
 struct TrayKeeper {
     shared: Arc<Shared>,
-    gui_command: Option<String>,
     handle: Option<ksni::Handle<tray::StatusTray>>,
     delay: Duration,
     next_try: Instant,
 }
 
 impl TrayKeeper {
-    fn new(shared: Arc<Shared>, gui_command: Option<String>) -> Self {
+    fn new(shared: Arc<Shared>) -> Self {
         TrayKeeper {
             shared,
-            gui_command,
             handle: None,
             delay: TRAY_BACKOFF_MIN,
             next_try: Instant::now(),
@@ -248,7 +242,6 @@ impl TrayKeeper {
         let tray = tray::StatusTray {
             status: self.shared.lock().clone(),
             shared: self.shared.clone(),
-            gui_command: self.gui_command.clone(),
         };
         // Sans hôte StatusNotifier, l'icône apparaîtra dès qu'il sera là.
         match tray.assume_sni_available(true).spawn().await {
@@ -285,12 +278,7 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve(gui_command: Option<String>, config_path: PathBuf) -> Result<ExitCode, String> {
-    if let Some(cmd) = &gui_command {
-        if cmdline::split(cmd).is_none() {
-            eprintln!("attention : commande de l'interface invalide (guillemet non fermé) : {cmd}");
-        }
-    }
+async fn serve(config_path: PathBuf) -> Result<ExitCode, String> {
     let shared = Arc::new(Shared {
         status: Mutex::new(DaemonStatus::default()),
         check_now: Notify::new(),
@@ -331,7 +319,7 @@ async fn serve(gui_command: Option<String>, config_path: PathBuf) -> Result<Exit
         .await
         .map_err(|e| format!("D-Bus : {e}"))?;
 
-    let mut tray = TrayKeeper::new(shared.clone(), gui_command);
+    let mut tray = TrayKeeper::new(shared.clone());
     tray.ensure().await;
 
     let status_path = api::status_file_path();

@@ -1,8 +1,8 @@
 //! Recherche de paquets nixpkgs : search.nixos.org (via `curl`), repli sur
 //! `nix search`, puis cache disque quand tout échoue.
 
-use crate::error::{Error, Result};
-use crate::run::{command, output_with_timeout, RunError};
+use super::error::{Error, Result};
+use super::run::{command, output_with_timeout, RunError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -17,7 +17,7 @@
 
       nixpkgsFor = forAllSystems (system: import nixpkgs { inherit system; });
 
-      # { packages, checks, tools, guiLibs } par système
+      # { packages, checks, tools } par système
       buildFor = forAllSystems (system: import ./nix { pkgs = nixpkgsFor.${system}; });
 
       extensionsFor = forAllSystems (
@@ -92,7 +92,6 @@
                       programs.image-downloader-visible.enable = true;
                       services.nixos-flakes = {
                         enable = true;
-                        gui.enable = true;
                         interval = "daily";
                         user = "alice";
                       }
@@ -157,7 +156,6 @@
         system:
         let
           pkgs = nixpkgsFor.${system};
-          guiLibs = buildFor.${system}.guiLibs;
         in
         {
           default = pkgs.mkShell {
@@ -173,9 +171,7 @@
               libnotify
               nixfmt
             ];
-            buildInputs = guiLibs;
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
           };
         }
       );

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-/// Erreur de `nixos-flakes-config`.
+/// Erreur de `nixconf`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Le Fichier de config n'est pas du Nix valide.

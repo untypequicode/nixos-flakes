@@ -1,8 +1,8 @@
 //! Ajout, retrait et déplacement de Paquets déclarés, en préservant la mise en forme.
 
-use crate::error::{Error, Result};
-use crate::locate::{list_locations, Entry, Location};
-use crate::validate;
+use super::error::{Error, Result};
+use super::locate::{list_locations, Entry, Location};
+use super::validate;
 
 fn find(src: &str, id: &str) -> Result<Location> {
     list_locations(src)

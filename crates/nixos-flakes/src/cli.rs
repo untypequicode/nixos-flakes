@@ -161,11 +161,7 @@ pub enum Command {
         check: bool,
     },
     /// Démon de session : icône d'état, vérifications et interface D-Bus (instance unique).
-    Daemon {
-        /// Commande qui ouvre l'interface graphique (absente : pas d'entrée « Ouvrir l'interface »).
-        #[arg(long, env = "NIXOS_FLAKES_GUI_COMMAND", value_name = "COMMANDE")]
-        gui_command: Option<String>,
-    },
+    Daemon,
     /// Marque un dépôt comme suivi.
     Track {
         /// Dossier du dépôt flake.

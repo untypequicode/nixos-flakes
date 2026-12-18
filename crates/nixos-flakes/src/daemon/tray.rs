@@ -50,30 +50,6 @@ fn pixmaps(kind: StateKind) -> Vec<ksni::Icon> {
 pub struct StatusTray {
     pub status: DaemonStatus,
     pub shared: Arc<Shared>,
-    pub gui_command: Option<String>,
-}
-
-/// Lance l'interface graphique (sans l'attendre plus qu'il ne faut).
-fn open_gui(command: &str) {
-    let Some(parts) = super::cmdline::split(command) else {
-        eprintln!("commande de l'interface invalide (guillemet non fermé) : {command}");
-        return;
-    };
-    let mut parts = parts.into_iter();
-    let Some(program) = parts.next() else { return };
-    match std::process::Command::new(program)
-        .args(parts)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            // Récolte le processus fils à sa fin pour ne pas laisser de zombie.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("impossible de lancer « {command} » : {e}"),
-    }
 }
 
 impl ksni::Tray for StatusTray {
@@ -102,15 +78,9 @@ impl ksni::Tray for StatusTray {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        if let Some(command) = &self.gui_command {
-            open_gui(command);
-        }
-    }
-
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
-        let mut items: Vec<ksni::MenuItem<Self>> = vec![
+        vec![
             StandardItem {
                 label: describe(&self.status),
                 enabled: false,
@@ -124,18 +94,7 @@ impl ksni::Tray for StatusTray {
                 ..Default::default()
             }
             .into(),
-        ];
-        if let Some(command) = self.gui_command.clone() {
-            items.push(
-                StandardItem {
-                    label: "Ouvrir l'interface".into(),
-                    activate: Box::new(move |_: &mut StatusTray| open_gui(&command)),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        items
+        ]
     }
 }
 

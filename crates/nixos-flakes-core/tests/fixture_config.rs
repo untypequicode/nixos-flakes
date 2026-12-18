@@ -1,6 +1,6 @@
 //! Parcourt une vraie config si `NIXOS_FLAKES_FIXTURE_CONFIG` pointe vers un dossier.
 
-use nixos_flakes_config::{add_package, list_locations, remove_package, validate};
+use nixos_flakes_core::nixconf::{add_package, list_locations, remove_package, validate};
 use std::path::{Path, PathBuf};
 
 fn nix_files(dir: &Path, out: &mut Vec<PathBuf>) {

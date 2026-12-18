@@ -100,10 +100,10 @@ impl From<CoreError> for Failure {
     }
 }
 
-impl From<nixos_flakes_config::Error> for Failure {
-    fn from(e: nixos_flakes_config::Error) -> Self {
+impl From<nixos_flakes_core::nixconf::Error> for Failure {
+    fn from(e: nixos_flakes_core::nixconf::Error) -> Self {
         match &e {
-            nixos_flakes_config::Error::Timeout { .. } => Failure::new(e.to_string())
+            nixos_flakes_core::nixconf::Error::Timeout { .. } => Failure::new(e.to_string())
                 .with_hint("vérifiez le réseau et l'état de Nix, puis réessayez.")
                 .with_code(EXIT_TIMEOUT),
             _ => Failure::new(e.to_string()),

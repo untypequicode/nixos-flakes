@@ -7,9 +7,8 @@
 ```
 Cargo.toml                    workspace (members = crates/*)
 crates/
-  nixos-flakes-core/          lib : toute la logique (synchrone, sans async)
+  nixos-flakes-core/          lib : toute la logique (synchrone, sans async ; sous-module `nixconf` : édition des Fichiers de config Nix)
   nixos-flakes/               bin `nixos-flakes` : CLI (clap) + sous-commande `daemon` (tokio, zbus, ksni)
-  nixos-flakes-gui/           bin `nixos-flakes-gui` : GUI iced, liée au démon
   <futur-outil>/              un crate par nouvel outil
 pkgs/<outil>/                  outils non-Rust (ex. extension Firefox), packagés à la main via nix/extensions.nix
 modules/                      modules NixOS : un fichier et un nom `nixosModules.<outil>` par outil (pas de module « default »)
@@ -21,7 +20,7 @@ Règle : un crate binaire de `crates/` devient automatiquement un `package` et u
 
 ## Contrat de `nixos-flakes-core`
 
-Tout est synchrone. Les commandes longues prennent un callback `&mut dyn FnMut(&str)` qui reçoit chaque ligne de sortie (stdout+stderr fusionnés) ; la GUI les appelle depuis un thread. Erreurs : `thiserror` dans un type `Error` unique + `type Result<T>`. Chaque module est testé avec des dépôts temporaires (`tempfile`).
+Tout est synchrone. Les commandes longues prennent un callback `&mut dyn FnMut(&str)` qui reçoit chaque ligne de sortie (stdout+stderr fusionnés) ;. Erreurs : `thiserror` dans un type `Error` unique + `type Result<T>`. Chaque module est testé avec des dépôts temporaires (`tempfile`).
 
 ### `config`
 ```rust
@@ -37,7 +36,7 @@ pub struct Config {
 pub enum Role { System, Tracked, Detected, Ignored }
 ```
 
-Résolution du dépôt système (`Config::system_repo_resolved()`, seule source de vérité ; aucun `/etc/nixos` en dur ailleurs), par priorité : (a) `system_repo` de la configuration utilisateur ; (b) variable `NIXOS_FLAKES_SYSTEM_REPO` (et `NIXOS_FLAKES_SYSTEM_ATTR`) ; (c) fichier de défauts système `/etc/nixos-flakes/config.toml` (mêmes clés `system_repo`, `system_attr`, écrit par le module NixOS ; chemin surchargeable par `NIXOS_FLAKES_SYSTEM_DEFAULTS`) ; (d) `/etc/nixos` seulement s'il contient `flake.nix`. Sinon aucun dépôt système : les commandes échouent avec la piste « nixos-flakes set-system <chemin> » ou `services.nixos-flakes.flakePath`. La provenance (`SystemRepoSource`) est affichée par `status`, `doctor` et la GUI. Les rôles sont comparés sur chemins canoniques (un lien `/etc/nixos` → `~/nixos` et sa cible désignent le même dépôt). Le dépôt système résolu est toujours listé, même hors des racines de scan.
+Résolution du dépôt système (`Config::system_repo_resolved()`, seule source de vérité ; aucun `/etc/nixos` en dur ailleurs), par priorité : (a) `system_repo` de la configuration utilisateur ; (b) variable `NIXOS_FLAKES_SYSTEM_REPO` (et `NIXOS_FLAKES_SYSTEM_ATTR`) ; (c) fichier de défauts système `/etc/nixos-flakes/config.toml` (mêmes clés `system_repo`, `system_attr`, écrit par le module NixOS ; chemin surchargeable par `NIXOS_FLAKES_SYSTEM_DEFAULTS`) ; (d) `/etc/nixos` seulement s'il contient `flake.nix`. Sinon aucun dépôt système : les commandes échouent avec la piste « nixos-flakes set-system <chemin> » ou `services.nixos-flakes.flakePath`. La provenance (`SystemRepoSource`) est affichée par `status` et `doctor`. Les rôles sont comparés sur chemins canoniques (un lien `/etc/nixos` → `~/nixos` et sa cible désignent le même dépôt). Le dépôt système résolu est toujours listé, même hors des racines de scan.
 
 ```rust
 impl Config {
@@ -102,7 +101,7 @@ pub enum UpgradeOutcome { AlreadyUpToDate, Applied(UpdateReport), RolledBack { r
 ```
 Sauvegarde `flake.lock` en mémoire, `update`, `apply` si changement ; en cas d'échec d'`apply` : restaure le `flake.lock` d'origine puis `rollback`.
 
-### `status` (agrégation pour GUI/CLI)
+### `status` (agrégation pour le démon et la CLI)
 ```rust
 pub struct RepoStatus { pub path: PathBuf, pub role: Role, pub git: GitState,
                         pub pending: Option<Vec<InputChange>> /* None = pas encore vérifié */,
@@ -121,7 +120,7 @@ Classes : `uptodate`, `outdated` (texte `❆ N`), `error` (texte `!`). Reprend l
 pub fn desktop(title: &str, body: &str, critical: bool); // notify-send, erreurs ignorées
 ```
 
-### `daemon` (contrat démon / service root / GUI)
+### `daemon` (contrat démon / service root / clients)
 Constantes, types et mandataire D-Bus partagés (le démon lui-même est dans `crates/nixos-flakes/src/daemon/`). Voir « Démon » plus bas.
 ```rust
 pub const BUS_NAME: &str;      // "io.github.untypequicode.NixosFlakes"
@@ -138,7 +137,7 @@ impl DaemonStatus { fn combine(..) -> Self; fn to_json(&self) -> String; fn from
 ```
 
 ### `icon`
-Rendu procédural de l'icône d'application (`app_rgba`) et du flocon coloré de la zone de notification (`flake_rgba`, `flake_argb`), partagé par la GUI et le démon.
+Rendu procédural du flocon coloré de la zone de notification (`flake_rgba`, `flake_argb`), utilisé par le démon.
 
 ## CLI `nixos-flakes`
 
@@ -152,15 +151,15 @@ nixos-flakes upgrade [PATH] [--attr NOM] [--notify]    mise à niveau automatiqu
 nixos-flakes sync [PATH] [--check]       fetch, avance/retard, puis pull --ff-only (--check : sans pull)
 nixos-flakes track|untrack|ignore PATH    gestion des rôles
 nixos-flakes set-system PATH [--attr NOM]   dépôt système (chemin relatif, ~, lien symbolique, espaces acceptés) et configuration nixosConfigurations.NOM
-nixos-flakes daemon [--gui-command CMD]   démon de session (voir plus bas)
+nixos-flakes daemon                     démon de session (voir plus bas)
 ```
 Codes de sortie : 0 ok, 1 erreur. `check --waybar` sort toujours 0 avec un JSON.
 
 ## Démon `nixos-flakes daemon`
 
-Processus unique de fond de la session (service utilisateur systemd lié à `graphical-session.target`), indépendant de la GUI. Il :
+Processus unique de fond de la session (service utilisateur systemd lié à `graphical-session.target`). Il :
 
-- héberge l'icône d'état (`ksni`, StatusNotifierItem) : flocon vert (à jour ou inconnu), orange (mises à jour), rouge (erreur) ; menu : ligne d'état, « Vérifier maintenant », « Ouvrir l'interface » (seulement si `--gui-command` ou `NIXOS_FLAKES_GUI_COMMAND` est fourni, ce que fait le module Nix quand `gui.enable`) ; aucun « Quitter » ;
+- héberge l'icône d'état (`ksni`, StatusNotifierItem) : flocon vert (à jour ou inconnu), orange (mises à jour), rouge (erreur) ; menu : ligne d'état, « Vérifier maintenant » ; aucun « Quitter » ;
 - vérifie le dépôt système et les dépôts suivis au démarrage, puis toutes les `check_interval_minutes` du `config.toml` (0 = jamais en périodique), à la demande, et dès que le fichier d'état de la mise à niveau change ;
 - envoie une notification de bureau (`notify-send`, `core::notify`) quand une vérification révèle des mises à jour jamais signalées depuis son démarrage (la première vérification signale tout ce qui est en attente) ;
 - surveille ce fichier d'état (sondage toutes les 5 s) : `nixos-flakes upgrade` (root) y écrit une `UpgradeRecord` (`outcome` : `up_to_date`, `applied`, `rolled_back`, `failed`). Une dernière mise à niveau en échec place l'état global en erreur jusqu'à la suivante ;
@@ -179,13 +178,13 @@ Processus unique de fond de la session (service utilisateur systemd lié à `gra
 
 JSON de `DaemonStatus` : `state` (`unknown`, `up_to_date`, `updates` ou `error`), `updates` (nombre d'inputs), `message` (détail d'erreur ou `null`), `checked_at` (Unix, secondes, ou `null`), `checking` (booléen), `upgrade` (`UpgradeRecord` : `outcome`, `finished_at`, `message`, ou `null`). Les clients Rust utilisent `nixos_flakes_core::daemon::DaemonProxy` ; si le nom de bus n'a pas de propriétaire, le démon n'est pas lancé.
 
-## GUI `nixos-flakes-gui`
+## Tableau de bord
 
-iced (Wayland/X11). Thème sombre/clair suivant le système, design moderne : barre latérale (Système / Suivis / Détectés / Ignorés) avec badges d'état, panneau de détail (diff par input, boutons Vérifier / Mettre à jour / Appliquer / Suivre / Ignorer), console de logs en direct, dialogue de commit (avant : modifs non commitées ; après : `flake.lock`), page Réglages, page Paquets (module `packages.rs` : état et plans de modification purs et testés, E/S bloquantes dans `iced::Task`, appels à `nixos-flakes-config` ; en `--demo`, données de `demo.rs` et écriture en mémoire seulement). Aucune icône ni option `--tray` : l'icône appartient au démon, fermer la fenêtre quitte la GUI. Lien au démon (`daemon_link.rs`, `DaemonProxy` sur le bus de session) : abonnement au signal `StatusChanged` (relecture de `GetStatus` toutes les 15 s pour détecter sa disparition, reconnexion toutes les 5 s), affichage de l'état dans la barre latérale et bouton « Vérifier maintenant » (`CheckNow`) ; démon absent = pas d'erreur, la GUI continue avec ses propres vérifications manuelles. Synchronisation (`sync.rs`, `core::git::{fetch,sync_status,pull_ff}`) du dépôt système : fetch à l'ouverture et sur demande uniquement, puis `pull --ff-only` refusé si arbre sale, historiques divergés ou pas d'amont. Terminal (`terminal.rs`, crate `iced_term` 0.8 sur `alacritty_terminal`, Rust pur donc sans dépendance native) : `$SHELL` lancé dans le dépôt système, touches non interceptées par les raccourcis de la GUI ; la GUI active la feature `tokio` d'iced pour piloter `zbus`. Les appels `core` se font dans des threads (`iced::Task::perform` + `std::thread`/canal pour les logs).
+Le tableau de bord web remplace l'ancienne GUI iced (supprimée), en cours : voir `docs/adr/`.
 
 ## Modules NixOS
 
-Un module NixOS n'est pas un programme : c'est un fichier de configuration réutilisable qui déclare des options (`services.…`) et les traduit en services systemd, paquets installés, etc. Chaque outil a le sien, exposé par le flake sous `nixosModules.<outil>` : `nixos-flakes` (ci-dessous) et `image-downloader-visible` (extension Firefox). Il n'y a pas de module `default`, pour rester explicite. La GUI est un paquet, que le module `nixos-flakes` installe si `gui.enable = true`.
+Un module NixOS n'est pas un programme : c'est un fichier de configuration réutilisable qui déclare des options (`services.…`) et les traduit en services systemd, paquets installés, etc. Chaque outil a le sien, exposé par le flake sous `nixosModules.<outil>` : `nixos-flakes` (ci-dessous) et `image-downloader-visible` (extension Firefox). Il n'y a pas de module `default`, pour rester explicite.
 
 ### nixosModules.nixos-flakes
 
@@ -194,7 +193,7 @@ Options à plat sous `services.nixos-flakes` :
 - `enable` : démon + icône d'état (service utilisateur `nixos-flakes-daemon`, lié à `graphical-session.target`, restreint à `user` par `ConditionUser` s'il est défini) ;
 - `interval` (`null` par défaut) : si défini (`OnCalendar`), active le service root + minuteur qui exécutent `nixos-flakes upgrade --notify` ; le service a un `StateDirectory` (`/var/lib/nixos-flakes`, lisible par tous) pour le fichier d'état ;
 - `flakePath` (défaut `/etc/nixos` ; peut être n'importe où, y compris dans le dossier personnel de `user` ; écrit dans `/etc/nixos-flakes/config.toml`), `flakeAttr` (`null` : nom d'hôte ; passé au service par `--attr` et écrit dans ce fichier), `user` (utilisateur du démon et propriétaire de `flake.lock` après la mise à niveau) ;
-- `gui.enable` : installe la GUI (nécessite `enable`) et la propose dans le menu de l'icône ;
+- `gui.enable` et `guiPackage` : supprimées (`mkRemovedOptionModule`), le tableau de bord sera inclus dans le démon ;
 - `systemRepo.{owner,path}` (`path` suit `flakePath` par défaut ; aucune ACL n'est posée quand `path` est dans le dossier personnel de `owner`, `safe.directory` l'est dès que `owner` ou `user` est défini), `githubTokenFile`. Le service root rend `flake.lock` et `.git/*` à leur propriétaire d'origine après chaque exécution.
 
 Alias avec avertissement : `services.nixos-auto-upgrade-custom.interval` et `services.nixos-flakes.autoUpgrade.{interval,flakePath,user}` sont renommés vers `interval`, `flakePath`, `user`. Les anciens `…enable` sont acceptés avec un avertissement : `true` sans `interval` vaut `interval = "daily"`. Pas d'alias pour l'ancien `gui.tray`.

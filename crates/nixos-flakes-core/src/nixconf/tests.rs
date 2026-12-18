@@ -1,4 +1,4 @@
-use crate::*;
+use super::*;
 
 fn names(l: &Location) -> Vec<&str> {
     l.entries
