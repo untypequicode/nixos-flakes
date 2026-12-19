@@ -318,6 +318,10 @@ in
 
       systemd.user.services.nixos-flakes-daemon = {
         description = "Démon nixos-flakes (icône d'état et vérification des mises à jour)";
+        # Pas de redémarrage pendant l'activation : le démon exécute souvent lui-même ce
+        # changement (job « Appliquer ») et le couperait. Il se relance seul une fois le job
+        # terminé s'il détecte une nouvelle version.
+        restartIfChanged = false;
         wantedBy = [ "graphical-session.target" ];
         partOf = [ "graphical-session.target" ];
         after = [ "graphical-session.target" ];

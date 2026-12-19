@@ -681,6 +681,13 @@ pub(crate) fn run_argv(
             ("pkexec", Some(126)) => {
                 "autorisation refusée ou annulée (pkexec, code 126) : rien n'a été fait".into()
             }
+            ("pkexec", Some(127)) if tail.contains("authentication agent") => {
+                "aucun agent polkit (fenêtre de mot de passe) n'est enregistré pour votre session : \
+                 rien n'a été fait. Un agent lancé avant polkit, ou dont polkit a redémarré depuis \
+                 (chaque reconstruction qui change les paquets le redémarre), doit se réenregistrer : \
+                 rouvrez la session ou relancez l'agent, puis réessayez."
+                    .into()
+            }
             ("pkexec", Some(127)) => {
                 "pkexec n'a pas pu obtenir l'autorisation ou lancer l'assistant (code 127) : rien n'a été fait".into()
             }

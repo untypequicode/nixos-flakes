@@ -435,6 +435,11 @@ impl App {
                 self.bus.emit(Event::Generations);
                 let app = self.clone();
                 tokio::task::spawn_blocking(move || app.refresh_generations());
+                // Nouvelle génération : si elle installe une autre version du démon, il se
+                // relance de lui-même une fois les jobs terminés (le module ne le redémarre pas
+                // pendant l'activation, ce qui couperait le job en cours).
+                let app = self.clone();
+                tokio::spawn(async move { app.restart_if_upgraded().await });
             }
             Effect::Upgrade(record) => {
                 if let Some(path) = nixos_flakes_core::daemon::status_file_path() {
@@ -445,6 +450,26 @@ impl App {
                 }
                 self.set_upgrade_record(Some(record));
             }
+        }
+    }
+
+    /// Relance le démon (par systemd) si le binaire de son unité n'est plus le sien, une fois
+    /// aucun job actif et après un délai laissant les clients lire l'état final.
+    async fn restart_if_upgraded(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if self.jobs.active().is_empty() {
+                break;
+            }
+        }
+        let differs = tokio::task::spawn_blocking(unit_binary_differs)
+            .await
+            .unwrap_or(false);
+        if differs {
+            eprintln!("nouvelle version du démon installée : redémarrage.");
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "--no-block", UNIT])
+                .status();
         }
     }
 
@@ -717,5 +742,86 @@ pub mod tests {
         assert_eq!(wait_final(&app, &b.id).await.state, JobState::Cancelled);
         assert_eq!(wait_final(&app, &a.id).await.state, JobState::Failed);
         assert_eq!(app.jobs.list().len(), 2);
+    }
+}
+
+/// Unité systemd utilisateur du démon (module NixOS).
+const UNIT: &str = "nixos-flakes-daemon.service";
+
+/// Vrai si l'unité du démon lance un autre binaire que celui en cours (nouvelle version
+/// installée par une application). Faux si le démon ne tourne pas sous cette unité.
+fn unit_binary_differs() -> bool {
+    let Ok(own) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(out) = std::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "ExecStart", "-p", "MainPID", UNIT])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let main_pid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("MainPID="))
+        .and_then(|p| p.trim().parse::<u32>().ok());
+    if main_pid != Some(std::process::id()) {
+        return false;
+    }
+    exec_start_path(&text).is_some_and(|p| store_package(&p) != store_package(&own))
+}
+
+/// Chemin du programme dans la sortie `systemctl show -p ExecStart`
+/// (`ExecStart={ path=/nix/store/… ; argv[]=… }`).
+fn exec_start_path(show: &str) -> Option<std::path::PathBuf> {
+    let line = show.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let rest = &line[line.find("path=")? + 5..];
+    let end = rest.find([' ', ';']).unwrap_or(rest.len());
+    Some(std::path::PathBuf::from(&rest[..end]))
+}
+
+/// Dossier de paquet du store (`/nix/store/<hash>-nom`) d'un chemin, pour comparer deux
+/// versions indépendamment du binaire enveloppé (`.nixos-flakes-wrapped`).
+fn store_package(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut it = p.components();
+    let mut out = std::path::PathBuf::new();
+    for _ in 0..4 {
+        out.push(it.next()?);
+    }
+    out.starts_with("/nix/store").then_some(out)
+}
+
+#[cfg(test)]
+mod upgrade_restart_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn exec_start_path_parses_systemctl_show() {
+        let s = "MainPID=42\nExecStart={ path=/nix/store/abc-nixos-flakes-0.1.0/bin/nixos-flakes ; argv[]=/nix/store/abc-nixos-flakes-0.1.0/bin/nixos-flakes daemon ; ignore_errors=no }\n";
+        assert_eq!(
+            exec_start_path(s),
+            Some(PathBuf::from(
+                "/nix/store/abc-nixos-flakes-0.1.0/bin/nixos-flakes"
+            ))
+        );
+        assert_eq!(exec_start_path("MainPID=1\n"), None);
+    }
+
+    #[test]
+    fn store_package_ignores_wrapper_name() {
+        let a = store_package(Path::new("/nix/store/abc-nf-0.1.0/bin/nixos-flakes"));
+        let b = store_package(Path::new(
+            "/nix/store/abc-nf-0.1.0/bin/.nixos-flakes-wrapped",
+        ));
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            store_package(Path::new("/nix/store/def-nf-0.1.0/bin/nixos-flakes"))
+        );
+        assert_eq!(
+            store_package(Path::new("/home/x/target/debug/nixos-flakes")),
+            None
+        );
     }
 }
