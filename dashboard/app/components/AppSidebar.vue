@@ -37,7 +37,7 @@ const first = computed(() => running.value[0] ?? null)
 </script>
 
 <template>
-  <nav class="flex h-full flex-col gap-1 px-3 pb-3 pt-3.5" aria-label="Navigation principale">
+  <nav class="flex h-full min-w-0 flex-col gap-1 px-3 pb-3 pt-3.5" aria-label="Navigation principale">
     <NuxtLink to="/" class="mb-2 flex items-center gap-2.5 rounded-md px-1.5 py-1" @click="emit('navigate')">
       <AppMark :tone="tone" :size="30" />
       <span class="min-w-0">
@@ -73,8 +73,8 @@ const first = computed(() => running.value[0] ?? null)
       </li>
     </ul>
 
-    <div class="mt-auto grid gap-2">
-      <NuxtLink v-if="first" :to="`/jobs/${first.id}`" class="panel block px-3 py-2.5 transition-colors hover:border-line-strong" @click="emit('navigate')">
+    <div class="mt-auto grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
+      <NuxtLink v-if="first" :to="`/jobs/${first.id}`" class="panel block min-w-0 overflow-hidden px-3 py-2.5 transition-colors hover:border-line-strong" @click="emit('navigate')">
         <span class="flex items-center gap-2 text-xs">
           <StatusDot tone="info" pulse :size="6" />
           <span class="min-w-0 flex-1 truncate font-medium">{{ first.label }}</span>
