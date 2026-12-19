@@ -14,20 +14,82 @@ use std::time::{Duration, Instant};
 /// Attente maximale du démarrage du démon.
 const START_WAIT: Duration = Duration::from_secs(10);
 
-/// Cherche `name` dans le `PATH`.
+/// Cherche `name` dans le `PATH` des programmes de bureau (voir `desktop_path`).
 pub fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = desktop_path(
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME"),
+        user_name(),
+    );
     std::env::split_paths(&path)
         .map(|d| d.join(name))
         .find(|p| p.is_file())
+}
+
+/// `PATH` des programmes de bureau lancés (navigateur, terminal) : celui du processus, complété
+/// des profils de l'utilisateur. Le service du démon a un `PATH` restreint (paquets du module) :
+/// sans cela, `xdg-open` trouve bien le `.desktop` du navigateur (home-manager) mais pas son
+/// exécutable, et n'ouvre rien.
+fn desktop_path(
+    current: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    user: Option<String>,
+) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = current
+        .as_deref()
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let Some(h) = home.filter(|h| !h.is_empty()) {
+        let h = PathBuf::from(h);
+        extra.push(h.join(".nix-profile/bin"));
+        extra.push(h.join(".local/state/nix/profile/bin"));
+        extra.push(h.join(".local/bin"));
+    }
+    if let Some(u) = user {
+        extra.push(PathBuf::from(format!("/etc/profiles/per-user/{u}/bin")));
+    }
+    extra.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
+    extra.push(PathBuf::from("/run/wrappers/bin"));
+    extra.push(PathBuf::from("/run/current-system/sw/bin"));
+    for d in extra {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// Nom de l'utilisateur courant (`USER`, sinon `LOGNAME`).
+fn user_name() -> Option<String> {
+    ["USER", "LOGNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+/// Chemin de `program` dans `path` (un nom sans `/`), sinon `program` tel quel.
+fn resolve_in(program: &str, path: &std::ffi::OsStr) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
+    }
+    std::env::split_paths(path)
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(program))
 }
 
 /// Lance un programme détaché (groupe de processus propre, entrées/sorties nulles) ; le
 /// processus est récolté par un fil dédié.
 fn spawn_detached(program: &str, args: &[String], cwd: Option<&Path>) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let mut cmd = Command::new(program);
+    let path = desktop_path(
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME"),
+        user_name(),
+    );
+    let mut cmd = Command::new(resolve_in(program, &path));
     cmd.args(args)
+        .env("PATH", &path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -177,6 +239,25 @@ pub fn open_cmd(config: &Config, job: Option<&str>, page: Option<&str>) -> CmdRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_path_adds_user_profiles_after_current() {
+        let p = desktop_path(
+            Some("/nix/store/x-git/bin:/run/current-system/sw/bin".into()),
+            Some("/home/alice".into()),
+            Some("alice".into()),
+        );
+        let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
+        assert_eq!(dirs[0], PathBuf::from("/nix/store/x-git/bin"));
+        assert!(dirs.contains(&PathBuf::from("/etc/profiles/per-user/alice/bin")));
+        assert!(dirs.contains(&PathBuf::from("/home/alice/.nix-profile/bin")));
+        // Pas de doublon pour un dossier déjà présent.
+        let sw = dirs
+            .iter()
+            .filter(|d| d.as_path() == Path::new("/run/current-system/sw/bin"))
+            .count();
+        assert_eq!(sw, 1);
+    }
 
     #[test]
     fn auth_url_encodes_code_and_page() {
