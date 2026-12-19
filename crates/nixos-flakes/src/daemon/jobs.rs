@@ -457,14 +457,17 @@ impl App {
     }
 }
 
-/// Notification de fin : tout échec ; les succès sauf vérification et récupération, et sauf
-/// pour un job lancé depuis la CLI (déjà affiché dans le terminal), hors mise à niveau
-/// (minuteur).
+/// Notification de fin : tout échec ; les succès sauf pour un job lancé depuis la CLI (déjà
+/// affiché dans le terminal), hors mise à niveau (minuteur). Vérification et récupération ne
+/// sont notifiées que lancées depuis l'icône d'état : c'est alors le seul retour visible.
 fn should_notify(s: &JobSnapshot) -> bool {
     match s.state {
         JobState::Succeeded => {
-            !matches!(s.kind.as_str(), "check" | "fetch")
-                && (s.origin != "cli" || s.kind == "upgrade")
+            if matches!(s.kind.as_str(), "check" | "fetch") {
+                s.origin == "tray"
+            } else {
+                s.origin != "cli" || s.kind == "upgrade"
+            }
         }
         JobState::Failed | JobState::RolledBack => true,
         _ => false,
