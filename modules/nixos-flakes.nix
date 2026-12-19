@@ -77,18 +77,48 @@ in
     (renamed [ "services" "nixos-flakes" "autoUpgrade" "flakePath" ] "flakePath")
     (renamed [ "services" "nixos-flakes" "autoUpgrade" "user" ] "user")
 
-    # Le tableau de bord est inclus dans le démon : ces options n'ont plus de raison d'être.
-    (lib.mkRemovedOptionModule [
-      "services"
-      "nixos-flakes"
-      "gui"
-      "enable"
-    ] "Le tableau de bord est désormais inclus dans le démon : supprimez cette option.")
-    (lib.mkRemovedOptionModule [
-      "services"
-      "nixos-flakes"
-      "guiPackage"
-    ] "Le tableau de bord est désormais inclus dans le démon : supprimez cette option.")
+    # Le tableau de bord est inclus dans le démon : ces options sont ignorées. Elles restent
+    # acceptées (avertissement, pas d'erreur) pour qu'une mise à jour du flake ne casse pas
+    # l'évaluation des configurations qui les définissent encore.
+    (
+      let
+        removed = [
+          [
+            "services"
+            "nixos-flakes"
+            "gui"
+            "enable"
+          ]
+          [
+            "services"
+            "nixos-flakes"
+            "guiPackage"
+          ]
+        ];
+        isSet = p: lib.getAttrFromPath p config != null;
+      in
+      {
+        options = lib.foldl' lib.recursiveUpdate { } (
+          map (
+            p:
+            lib.setAttrByPath p (mkOption {
+              type = types.nullOr types.anything;
+              default = null;
+              visible = false;
+              description = "Obsolète et ignorée : le tableau de bord est inclus dans le démon.";
+            })
+          ) removed
+        );
+        config.warnings = map (
+          p:
+          "⚠⚠⚠ nixos-flakes : l'option `${lib.showOption p}` est OBSOLÈTE et IGNORÉE. "
+          + "L'interface graphique (iced) a été remplacée par le tableau de bord web, inclus dans "
+          + "le démon (`services.nixos-flakes.enable`) et ouvert par l'icône d'état ou "
+          + "`nixos-flakes open`. Supprimez cette option de votre configuration : elle pourra "
+          + "devenir une erreur dans une version future."
+        ) (lib.filter isSet removed);
+      }
+    )
 
     # Anciens `enable` : acceptés avec un avertissement. `true` sans `interval` garde l'ancien
     # comportement (mise à niveau quotidienne).

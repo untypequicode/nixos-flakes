@@ -125,6 +125,8 @@
               };
               # Sans tableau de bord : le démon sert seulement l'API.
               nodash = mkEval { dashboard.package = null; };
+              # Ancienne option de la GUI : ignorée avec un avertissement, jamais bloquante.
+              oldgui = mkEval { gui.enable = true; };
               # `interval` sans `user` : assertion en échec (la toplevel n'est pas évaluée).
               nouser = mkEval { user = null; };
               # Ancienne option renommée : toujours acceptée.
@@ -223,11 +225,15 @@
                 assert lib.assertMsg (
                   (timer legacy).timerConfig.OnCalendar == "weekly"
                 ) "alias autoUpgrade.interval";
+                assert lib.assertMsg (
+                  lib.any (lib.hasInfix "gui.enable") oldgui.config.warnings && failedAssertions oldgui == [ ]
+                ) "gui.enable : avertissement non bloquant";
                 [
                   defaults
                   home
                   srv
                   legacy
+                  oldgui
                 ];
             in
             pkgs.runCommand "nixos-flakes-module-eval" { } ''
