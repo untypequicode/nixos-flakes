@@ -652,6 +652,32 @@ pub async fn delete_token() -> ApiResult {
 // Divers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoUpgradeBody {
+    active: bool,
+}
+
+/// `POST /api/auto-upgrade` : suspend ou reprend le minuteur jusqu'à la prochaine session.
+pub async fn set_auto_upgrade(
+    State(app): State<Arc<App>>,
+    Json(body): Json<AutoUpgradeBody>,
+) -> ApiResult {
+    let a = app.clone();
+    blocking(move || crate::daemon::refresh_timer(&a)).await?;
+    if !lock(&app.timer).installed {
+        return Err(ApiError::conflict(
+            "le minuteur de la mise à niveau automatique n'est pas installé",
+            Some("définissez services.nixos-flakes.interval dans la configuration NixOS."),
+        ));
+    }
+    let a = app.clone();
+    blocking(move || crate::daemon::set_timer_active(&a, body.active))
+        .await?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "auto_upgrade": lock(&app.timer).clone() })).into_response())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalBody {

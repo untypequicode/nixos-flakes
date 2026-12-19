@@ -114,7 +114,9 @@ Chaque démarrage du démon crée un jeton aléatoire (`$XDG_RUNTIME_DIR/nixos-f
 
 Les opérations longues (vérification, mise à jour, application, mise à niveau, retour arrière, nettoyage, édition des paquets…) sont des **jobs** du démon : une seule à la fois par dépôt, les opérations privilégiées l'une après l'autre ; elles continuent si le navigateur est fermé. Leurs journaux complets sont gardés dans `~/.local/state/nixos-flakes/jobs/` (50 derniers). L'API (REST + SSE) est décrite dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-L'interface web elle-même (SPA) est en cours de construction ; sans elle, le démon affiche une page « Tableau de bord non installé » et la CLI fonctionne normalement.
+Pages : **Vue d'ensemble** (état, inputs en attente, dépôt système, mise à niveau automatique avec sa prochaine exécution et « Suspendre » / « Reprendre », actions Vérifier, Mettre à jour, Synchroniser, Mettre à niveau, Appliquer en switch / boot / test), **Dépôts** (Système, Suivis, Détectés, Ignorés ; inputs à sélectionner pour une mise à jour partielle, état git, commit, envoi, synchronisation avec ses raisons de refus), **Jobs** (progression, journal vivant, annulation, résumé des échecs nix avec la correction à appliquer, par exemple `permittedInsecurePackages`), **Générations** (passer à une génération, revenir à la précédente, comparer deux générations, nettoyage avec aperçu), **Paquets** (recherche nixpkgs, ajout, retrait et déplacement avec aperçu du diff) et **Réglages** (racines de scan, intervalle, port, navigateur, thème, jeton GitHub). Clavier : `Ctrl+K` (palette de commandes), `?` (raccourcis), `G` puis une lettre pour changer de page. Le thème suit le système, avec un choix manuel dans les réglages.
+
+Le module NixOS installe la SPA par défaut (`services.nixos-flakes.dashboard.package`) ; avec `dashboard.package = null`, le démon affiche une page « Tableau de bord non installé » et la CLI fonctionne normalement. Le paquet `nixos-flakes` pointe aussi vers elle, si bien que `nix run .#nixos-flakes -- daemon` la sert. Développement de l'interface : [dashboard/README.md](dashboard/README.md).
 
 ### Jeton GitHub
 
@@ -270,7 +272,7 @@ Pour un dépôt dans le dossier personnel, le module adapte les droits : si `sys
 ## Développement
 
 ```bash
-nix develop                         # cargo, clippy, rustfmt
+nix develop                         # cargo, clippy, rustfmt, nodejs, pnpm
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p nixos-flakes -- list --all
@@ -281,12 +283,13 @@ Organisation :
 
 ```text
 crates/nixos-flakes-core/   logique partagée (config, scan, lock, git, nix, nixconf, upgrade…)
-crates/nixos-flakes/        CLI
+crates/nixos-flakes/        CLI, démon, assistant privilégié
+dashboard/                  tableau de bord (Nuxt, SPA statique)
 modules/nixos-flakes.nix    module NixOS
 nix/                        packaging (auto-découverte des crates)
 ```
 
-Sorties du flake : `packages` (un paquet par crate, plus l'extension), `apps` (`nix run .` lance `nixos-flakes`), `overlays.default` (les outils et les paquets de l'extension), `nixosModules.default` (= `nixos-flakes`) et `nixosModules.image-downloader-visible`, `lib.mkImageDownloaderExtensionSettings`, `formatter` (nixfmt). `checks` : build, tests, clippy, rustfmt, `nixfmt`, `nixos-module-eval` (évalue le module avec plusieurs variantes d'options et leurs assertions) et, si le `.xpi` signé est présent, `image-downloader-signed-version`.
+Sorties du flake : `packages` (un paquet par crate, `nixos-flakes-dashboard`, plus l'extension), `apps` (`nix run .` lance `nixos-flakes`), `overlays.default` (les outils et les paquets de l'extension), `nixosModules.default` (= `nixos-flakes`) et `nixosModules.image-downloader-visible`, `lib.mkImageDownloaderExtensionSettings`, `formatter` (nixfmt). `checks` : build, tests, clippy, rustfmt, `dashboard` (SPA, avec vitest et vue-tsc), `nixfmt`, `nixos-module-eval` (évalue le module avec plusieurs variantes d'options et leurs assertions) et, si le `.xpi` signé est présent, `image-downloader-signed-version`.
 
 ### Ajouter un outil
 

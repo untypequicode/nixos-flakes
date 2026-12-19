@@ -189,12 +189,9 @@ impl StatusTray {
     fn toggle_timer(&self, start: bool) {
         let app = self.app.clone();
         self.rt.spawn_blocking(move || {
-            let verb = if start { "start" } else { "stop" };
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", verb, TIMER_UNIT])
-                .stdin(std::process::Stdio::null())
-                .status();
-            super::refresh_timer(&app);
+            if let Err(e) = super::set_timer_active(&app, start) {
+                eprintln!("{e}");
+            }
         });
     }
 }

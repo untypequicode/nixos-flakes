@@ -68,6 +68,7 @@ pub fn router(http: Http) -> Router {
             "/api/settings/github-token",
             put(api::put_token).delete(api::delete_token),
         )
+        .route("/api/auto-upgrade", post(api::set_auto_upgrade))
         .route("/api/open-terminal", post(api::open_terminal))
         .route("/api/auth/code", post(api::auth_code))
         .route("/api/events", get(sse::events))
@@ -413,6 +414,24 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn auto_upgrade_rejects_invalid_body() {
+        // Corps invalide : refusé avant tout appel à systemctl (le vrai minuteur de la
+        // session n'est jamais touché par les tests).
+        let (r, _, _d) = setup(None);
+        for bad in [r#"{"active":"oui"}"#, r#"{"active":true,"x":1}"#, "{}"] {
+            let resp = send(
+                &r,
+                bearer(req(Method::POST, "/api/auto-upgrade"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad))
+                    .unwrap(),
+            )
+            .await;
+            assert!(resp.status().is_client_error(), "{bad}");
+        }
     }
 
     async fn json_of(resp: Response) -> serde_json::Value {

@@ -226,7 +226,8 @@ in
 
       package = mkOption {
         type = types.nullOr types.package;
-        default = null;
+        default = self.packages.${system}.nixos-flakes-dashboard;
+        defaultText = lib.literalExpression "nixos-flakes.packages.\${system}.nixos-flakes-dashboard";
         description = ''
           Interface web construite (SPA statique) servie par le démon, exportée dans
           `NIXOS_FLAKES_DASHBOARD_DIR`. `null` : le démon sert une page indiquant que le

@@ -70,6 +70,27 @@ pub fn open_page(app: &App, page: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Suspend (`stop`) ou reprend (`start`) le minuteur de la mise à niveau automatique jusqu'à la
+/// prochaine session (non persistant), puis relit son état (bloquant). Partagé par l'icône
+/// d'état et `POST /api/auto-upgrade`.
+pub fn set_timer_active(app: &App, active: bool) -> Result<(), String> {
+    let verb = if active { "start" } else { "stop" };
+    let res = std::process::Command::new("systemctl")
+        .args(["--user", verb, tray::TIMER_UNIT])
+        .stdin(std::process::Stdio::null())
+        .output();
+    refresh_timer(app);
+    match res {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "systemctl --user {verb} {} a échoué : {}",
+            tray::TIMER_UNIT,
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("systemctl introuvable : {e}")),
+    }
+}
+
 /// Relit l'état du minuteur de la mise à niveau automatique (bloquant).
 pub fn refresh_timer(app: &App) {
     let out = std::process::Command::new("systemctl")

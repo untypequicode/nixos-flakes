@@ -32,6 +32,9 @@ let
   ];
   systemPath = "/run/wrappers/bin:/run/current-system/sw/bin";
 
+  # Tableau de bord (SPA statique), servi par le démon ; voir nix/dashboard.nix.
+  dashboard = import ./dashboard.nix { inherit pkgs root version; };
+
   # Réglages propres à certains outils, indexés par nom de crate.
   extras = {
     nixos-flakes = {
@@ -76,7 +79,9 @@ let
           --fish <($out/bin/nixos-flakes completions fish)
       '';
       # Repli quand /etc/nixos-flakes/config.toml ne donne pas `helper` : l'assistant du même paquet.
-      wrapArgs = "--set-default NIXOS_FLAKES_HELPER $out/libexec/nixos-flakes-helper";
+      # Idem pour le tableau de bord : `nix run .#nixos-flakes -- daemon` sert la SPA du même
+      # flake (le module NixOS pose sa propre valeur, `dashboard.package`).
+      wrapArgs = "--set-default NIXOS_FLAKES_HELPER $out/libexec/nixos-flakes-helper --set-default NIXOS_FLAKES_DASHBOARD_DIR ${dashboard}";
     };
   };
 
@@ -158,6 +163,8 @@ let
 
   checks = {
     build = default;
+    # Construction de la SPA, avec ses tests unitaires (vitest) et la vérification des types.
+    inherit dashboard;
     tests = pkgs.rustPlatform.buildRustPackage {
       pname = "nixos-flakes-tests";
       inherit version src cargoLock;
@@ -194,6 +201,7 @@ in
 {
   packages = tools // {
     inherit default;
+    nixos-flakes-dashboard = dashboard;
   };
   inherit checks;
   # Pour l'overlay : seulement les outils, sans `default`.

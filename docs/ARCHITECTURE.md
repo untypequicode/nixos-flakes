@@ -13,7 +13,8 @@ crates/
   <futur-outil>/              un crate par nouvel outil
 pkgs/<outil>/                  outils non-Rust (ex. extension Firefox), packagés à la main via nix/extensions.nix
 modules/                      modules NixOS : un fichier et un nom `nixosModules.<outil>` par outil (pas de module « default »)
-nix/                          packaging (auto-découverte des crates)
+dashboard/                    tableau de bord : SPA Nuxt (voir « Tableau de bord : interface web »)
+nix/                          packaging (auto-découverte des crates ; nix/dashboard.nix pour la SPA)
 docs/                         documentation
 ```
 
@@ -261,7 +262,7 @@ Limite assumée : le dépôt système est modifiable par son propriétaire, et `
 
 ## Tableau de bord : serveur et API HTTP
 
-Interface web (SPA Nuxt générée en statique, construite à l'étape suivante) servie par le démon ; c'est la seule interface graphique (ADR 0001). Cette section est le contrat complet entre le démon et la SPA (et la CLI).
+Interface web (SPA Nuxt générée en statique, voir « Tableau de bord : interface web ») servie par le démon ; c'est la seule interface graphique (ADR 0001). Cette section est le contrat complet entre le démon et la SPA (et la CLI).
 
 ### Serveur
 
@@ -359,6 +360,7 @@ Un job `rolled_back` porte `error` (cause de l'échec d'activation) et `piste`.
 | `PUT /api/settings` | champs partiels : `scan_roots: [chemin absolu ou ~/…]`, `scan_depth: 1..10`, `check_interval_minutes: 0..10080`, `dashboard_port: 1024..65535\|null`, `browser_command: str\|null` | 200 Settings | 400 (champ inconnu ou invalide) |
 | `PUT /api/settings/github-token` | `{token: str}` | 200 `{github_token: Token}` | 400, 409 (jeton fourni par Nix) |
 | `DELETE /api/settings/github-token` | `{}` ou vide (Content-Type JSON) | 200 `{github_token: Token}` | — |
+| `POST /api/auto-upgrade` | `{active: bool}` | 200 `{auto_upgrade: TimerInfo}` : `systemctl --user start\|stop` du minuteur `nixos-flakes-upgrade.timer`, jusqu'à la prochaine session (non persistant, comme l'icône d'état) | 400/422 (corps invalide), 409 (minuteur non installé), 500 |
 | `POST /api/open-terminal` | `{repo?: id}` (défaut : dépôt système) | **202** `{terminal: str}` : `xdg-terminal-exec`, sinon `$TERMINAL`, sinon un terminal courant, détaché, dossier courant = dépôt | 404, 503 |
 | `POST /api/auth/code` | `{}` (jeton Bearer seulement) | 200 `{code: str}` à usage unique, 2 min | 403 avec le cookie |
 | `GET /api/events` | — | flux SSE (ci-dessous) | — |
@@ -380,6 +382,32 @@ Settings : `{config_path, scan_roots: [str], scan_depth, check_interval_minutes,
 
 Commentaire `: ping` toutes les 15 s. `Last-Event-ID` n'est pas rejoué : à chaque (re)connexion, le client relit l'état par l'API REST (`/api/status`, `/api/repos`, `/api/jobs`, puis `/api/jobs/{id}?since=N` pour un journal affiché).
 
+## Tableau de bord : interface web
+
+SPA Nuxt 4 dans `dashboard/` : `ssr: false`, `nuxt generate` → `.output/public`, packagée par `nix/dashboard.nix` (`stdenvNoCC` + `fetchPnpmDeps` à empreinte fixe + `pnpmConfigHook` ; la construction lance aussi `vitest` et `nuxt typecheck`) et exposée en `packages.<system>.nixos-flakes-dashboard` et `checks.<system>.dashboard`. Pile : TypeScript strict, Tailwind CSS v4, Reka UI (primitives accessibles : dialogues, menus, infobulles, notifications, cases à cocher, boutons radio), icônes Lucide compilées dans le bundle (`unplugin-icons`), police IBM Plex Sans Variable auto-hébergée (sous-ensemble latin). Ni Nuxt UI, ni bibliothèque de graphiques, ni Pinia.
+
+```
+dashboard/
+  nuxt.config.ts           SPA statique, aucune ressource externe ; relais /api en développement
+  dev-proxy.ts             `pnpm dev` : /api → démon (port et jeton de dashboard.json)
+  modules/csp.ts           déplace le <script> de configuration en ligne de Nuxt dans /nuxt-config.js
+  public/                  theme.js (thème choisi, appliqué avant le rendu), favicon.svg
+  app/assets/main.css      jetons clair/sombre, échelle typographique, composants de base
+  app/utils/               types de l'API, client HTTP, réducteur SSE, journal borné, résumé d'échec, mise en forme
+  app/composables/         useLive (état vivant), useActions, useDialogs, useTheme, useShortcuts, useCommands…
+  app/components/          primitives (UiDialog, UiTip, Badge, ProgressBar…) et blocs (LogView, CommandPalette…)
+  app/pages/               index, depots/[id], jobs/[id], generations, paquets, reglages
+  tests/                   vitest
+```
+
+**État vivant** (`useLive`, sans Pinia) : un seul `EventSource('/api/events')`. À l'ouverture et sur `resync`, relecture de `/api/status`, `/api/repos` et `/api/jobs` ; `job` et `status` sont appliqués par un réducteur pur (`utils/live.ts`, testé) qui tient aussi la liste des jobs actifs et le job de chaque dépôt ; `repos` et `generations` incrémentent des compteurs que les vues surveillent pour relire. Coupure : sonde `GET /api/status` (401 → page « Session expirée — relancez nixos-flakes open » ; erreur réseau → bandeau « Le démon ne répond pas »), puis reconnexion après 1 s, 2 s, 4 s… (30 s au plus). `auto_upgrade` (prochaine exécution du minuteur) est relu chaque minute.
+
+**Journal d'un job** (`LogView`, `utils/logring.ts`) : `GET /api/jobs/{id}?since=0`, puis les événements `log` ; une tranche qui commence après la dernière ligne connue déclenche une relecture `?since=N`, de même qu'une reconnexion du flux. 5000 lignes gardées, 2000 affichées (le reste se télécharge : `GET /api/jobs/{id}/log`). Défilement automatique suspendu dès qu'on remonte (« Suivre », touche `F`). En échec, `utils/failure.ts` extrait les lignes `error:` et reconnaît les causes fréquentes (paquet non sûr → `permittedInsecurePackages`, licence non libre, paquet cassé, empreinte, option inconnue, limite GitHub → réglages, disque plein → nettoyage, réseau, autorisation refusée, construction en échec).
+
+**Requêtes** : même origine, cookie de session ; les requêtes modifiantes portent toujours `Content-Type: application/json` et un corps JSON (`{}` au besoin) ; les erreurs `{error, piste}` sont affichées telles quelles (un corps non JSON, par exemple un rejet 422 d'axum, est montré en texte).
+
+**Interface** : barre latérale (tiroir sous 1024 px), palette de commandes `Ctrl/⌘K`, raccourcis (`?`, `V` vérifier, `G` puis `O`/`D`/`J`/`G`/`P`/`R`, `/` recherche de paquets), thème système avec choix manuel (`localStorage`, appliqué par `/theme.js`), `prefers-reduced-motion` respecté. Couleurs d'état identiques à l'icône d'état : vert à jour, orange mises à jour, rouge erreur.
+
 ## Modules NixOS
 
 Un module NixOS n'est pas un programme : c'est un fichier de configuration réutilisable qui déclare des options (`services.…`) et les traduit en services systemd, paquets installés, etc. Chaque outil a le sien, exposé par le flake sous `nixosModules.<outil>` : `nixos-flakes` (ci-dessous) et `image-downloader-visible` (extension Firefox). Il n'y a pas de module `default`, pour rester explicite.
@@ -389,7 +417,7 @@ Un module NixOS n'est pas un programme : c'est un fichier de configuration réut
 Options à plat sous `services.nixos-flakes` :
 
 - `enable` : démon + icône d'état (service utilisateur `nixos-flakes-daemon`, lié à `graphical-session.target`, restreint à `user` par `ConditionUser` s'il est défini) ; PATH git, nix, libnotify, xdg-utils, systemd ;
-- `dashboard.port` (port, défaut 7319) : écrit `dashboard_port` dans `/etc/nixos-flakes/config.toml` ; `dashboard.package` (`null` par défaut) : SPA construite, exportée dans `NIXOS_FLAKES_DASHBOARD_DIR` pour le démon (sans elle : page « non installé », API disponible) ;
+- `dashboard.port` (port, défaut 7319) : écrit `dashboard_port` dans `/etc/nixos-flakes/config.toml` ; `dashboard.package` (défaut : `packages.<system>.nixos-flakes-dashboard` du flake) : SPA construite, exportée dans `NIXOS_FLAKES_DASHBOARD_DIR` pour le démon (`null` : page « non installé », API disponible). L'enveloppe de la CLI pose aussi `NIXOS_FLAKES_DASHBOARD_DIR` par défaut (`--set-default`) sur la SPA du même flake, pour `nix run` ;
 - `interval` (`null` par défaut) : si défini (`OnCalendar`), active le **minuteur utilisateur** `nixos-flakes-upgrade` (`Persistent=true`, `wantedBy = timers.target`) et son service oneshot (`nixos-flakes upgrade --notify`, `ConditionUser = user`, PATH git/nix/libnotify, jeton, `Nice`/IO idle, `restartIfChanged = false`), plus la règle polkit de `apply switch` pour `user` ; exige `user` (assertion). Plus de service root ni de `StateDirectory` : l'état est dans `$XDG_STATE_HOME/nixos-flakes/upgrade.json` ;
 - `flakePath` (défaut `/etc/nixos` ; peut être n'importe où, y compris dans le dossier personnel de `user` ; écrit dans `/etc/nixos-flakes/config.toml`), `flakeAttr` (`null` : nom d'hôte ; écrit dans ce fichier), `user` (utilisateur du démon et de la mise à niveau automatique) ; ce fichier porte aussi `helper = "<paquet>/libexec/nixos-flakes-helper"` et `dashboard_port` ; `enable` ou `interval` activent `security.polkit.enable` et mettent le paquet dans `environment.systemPackages` (lien de sa politique polkit) ;
 - `gui.enable` et `guiPackage` : supprimées (`mkRemovedOptionModule`), le tableau de bord est servi par le démon ;

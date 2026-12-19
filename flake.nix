@@ -119,6 +119,8 @@
                 flakePath = "/srv/nixos";
                 systemRepo.owner = "alice";
               };
+              # Sans tableau de bord : le démon sert seulement l'API.
+              nodash = mkEval { dashboard.package = null; };
               # `interval` sans `user` : assertion en échec (la toplevel n'est pas évaluée).
               nouser = mkEval { user = null; };
               # Ancienne option renommée : toujours acceptée.
@@ -157,9 +159,14 @@
                 assert lib.assertMsg (lib.any (
                   p: lib.hasPrefix "xdg-utils" (p.pname or p.name or "")
                 ) (daemonUnit defaults).path) "xdg-utils dans le PATH du démon";
+                # SPA servie par défaut (paquet du flake) ; `dashboard.package = null` la retire.
                 assert lib.assertMsg (
-                  !((daemonUnit defaults).environment ? NIXOS_FLAKES_DASHBOARD_DIR)
-                ) "pas de SPA par défaut";
+                  noCtx (daemonUnit defaults).environment.NIXOS_FLAKES_DASHBOARD_DIR
+                  == noCtx "${self.packages.${system}.nixos-flakes-dashboard}"
+                ) "SPA du flake servie par défaut";
+                assert lib.assertMsg (
+                  !((daemonUnit nodash).environment ? NIXOS_FLAKES_DASHBOARD_DIR)
+                ) "dashboard.package = null : pas de SPA";
                 # Mise à niveau automatique : minuteur utilisateur, plus aucun service root.
                 assert lib.assertMsg (
                   (timer defaults).timerConfig.OnCalendar == "daily"
@@ -245,6 +252,9 @@
               nix
               libnotify
               nixfmt
+              # Tableau de bord (dashboard/) : pnpm dev, pnpm generate, pnpm test.
+              nodejs_22
+              pnpm_10
             ];
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           };
