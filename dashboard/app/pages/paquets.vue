@@ -3,6 +3,7 @@ import { DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuP
 import { api } from '~/utils/api'
 import type { JobSpec, PackageLocation, PackagesResponse, SearchResult } from '~/utils/types'
 import { isActive } from '~/utils/labels'
+import { packageLabel } from '~/utils/format'
 import IconSearch from '~icons/lucide/search'
 import IconPlus from '~icons/lucide/plus'
 import IconX from '~icons/lucide/x'
@@ -180,8 +181,8 @@ const locLabel = (l: PackageLocation) => l.attr_path + (l.scope ? ` (with ${l.sc
                   </UiTip>
                 </div>
                 <ul v-if="l.packages.length" class="flex flex-wrap gap-1.5">
-                  <li v-for="p in l.packages" :key="p.name" class="group inline-flex h-7 items-center gap-1 rounded-md border border-line bg-surface-2 pl-2.5 pr-1 text-xs">
-                    <span class="mono">{{ p.name }}</span>
+                  <li v-for="p in l.packages" :key="p.name" class="group inline-flex h-7 min-w-0 max-w-full items-center gap-1 rounded-md border border-line bg-surface-2 pl-2.5 pr-1 text-xs" :class="{ 'pr-2.5': !p.simple || l.read_only }" :title="p.simple ? undefined : p.name">
+                    <span class="mono truncate" :class="{ 'italic text-muted': !p.simple }">{{ packageLabel(p.name) }}</span>
                     <template v-if="!l.read_only && p.simple">
                       <DropdownMenuRoot v-if="writable.length > 1" :modal="false">
                         <DropdownMenuTrigger class="flex size-5 items-center justify-center rounded text-subtle hover:bg-surface-3 hover:text-fg" :aria-label="`Déplacer ${p.name}`">

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clampPercent, formatBytes, formatDelta, formatDuration, plural, progressLine, relativeTime, shortRev, storeName, tildify } from '~/utils/format'
+import { clampPercent, formatBytes, formatDelta, formatDuration, packageLabel, plural, progressLine, relativeTime, shortRev, storeName, tildify } from '~/utils/format'
 import { parseErrorBody } from '~/utils/api'
 import { lockCommitMessage, syncRefusal } from '~/utils/commit'
 import { deletable, totalDelta, versions } from '~/utils/generations'
@@ -87,5 +87,21 @@ describe('générations', () => {
     expect(totalDelta([{ name: 'a', old_versions: [], new_versions: ['1'], size_delta_bytes: 10, kind: 'added' }, { name: 'b', old_versions: [''], new_versions: [''], size_delta_bytes: null, kind: 'size' }])).toBe(10)
     expect(versions([])).toBe('∅')
     expect(versions(['', '2.0'])).toBe('ε, 2.0')
+  })
+})
+
+describe('packageLabel', () => {
+  it('garde un paquet simple', () => {
+    expect(packageLabel('ripgrep')).toBe('ripgrep')
+    expect(packageLabel('python3Packages.requests')).toBe('python3Packages.requests')
+  })
+  it('résume une expression par le nom déclaré', () => {
+    const e = `(pkgs.writeShellApplication {\n  name = "caffeine-toggle";\n  runtimeInputs = [ pkgs.libnotify ];\n  text = ''…'';\n})`
+    expect(packageLabel(e)).toBe('caffeine-toggle (writeShellApplication)')
+  })
+  it('tronque une expression sans nom', () => {
+    const l = packageLabel('(callPackage ./pkgs/un-paquet-local-au-nom-tres-long { inherit foo bar; })')
+    expect(l.length).toBeLessThanOrEqual(40)
+    expect(l.endsWith('…')).toBe(true)
   })
 })

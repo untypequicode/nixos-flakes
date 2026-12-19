@@ -104,3 +104,17 @@ export function storeName(path: string): string {
   const base = path.split('/').pop() ?? path
   return base.replace(/^[a-z0-9]{32}-/, '')
 }
+
+/**
+ * Libellé court d'un paquet déclaré. Un paquet simple (`ripgrep`) est rendu tel quel ; une
+ * expression (`(pkgs.writeShellApplication { name = "x"; … })`) est résumée par le nom qu'elle
+ * déclare, sinon par son début sur une ligne, pour ne pas déborder de sa pastille.
+ */
+export function packageLabel(text: string, max = 40): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (!/[\s({]/.test(flat)) return flat
+  const name = /\bname\s*=\s*"([^"]+)"/.exec(flat)?.[1]
+  const fn = /^\(?\s*(?:pkgs\.)?([\w.-]+)/.exec(flat)?.[1]
+  if (name) return fn && fn !== name ? `${name} (${fn})` : name
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
