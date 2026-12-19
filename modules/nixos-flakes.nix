@@ -39,6 +39,7 @@ let
     system_repo = ${builtins.toJSON cfg.flakePath}
     helper = ${builtins.toJSON helperPath}
     dashboard_port = ${toString cfg.dashboard.port}
+    apply_mode = ${builtins.toJSON cfg.applyMode}
   ''
   + lib.optionalString (cfg.flakeAttr != null) ''
     system_attr = ${builtins.toJSON cfg.flakeAttr}
@@ -202,6 +203,23 @@ in
       '';
     };
 
+    applyMode = mkOption {
+      type = types.enum [
+        "switch"
+        "boot"
+      ];
+      default = "switch";
+      example = "boot";
+      description = ''
+        Mode d'application de la mise à niveau automatique. `"switch"` : la nouvelle génération est
+        activée tout de suite, pendant la session. `"boot"` : elle est seulement installée comme
+        génération par défaut et activée au prochain démarrage ; rien ne change pendant la session
+        (le noyau et les services en cours ne bougent pas). Écrit dans
+        `/etc/nixos-flakes/config.toml` (`apply_mode`), lu par la CLI et le démon ; la règle polkit
+        n'autorise sans mot de passe que `apply <mode>` pour ce mode exactement.
+      '';
+    };
+
     user = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -209,7 +227,7 @@ in
       description = ''
         Utilisateur de la machine. Le démon (service utilisateur) n'est lancé que pour lui.
         La mise à niveau automatique (minuteur utilisateur) s'exécute dans sa session et la règle
-        polkit l'autorise, lui seul, à lancer `apply switch` de l'assistant privilégié sans mot de
+        polkit l'autorise, lui seul, à lancer `apply <applyMode>` de l'assistant privilégié sans mot de
         passe. Obligatoire quand `interval` est défini.
         `null` : le démon peut être lancé pour tout utilisateur.
       '';
@@ -400,7 +418,7 @@ in
         };
       };
 
-      # `apply switch` de l'assistant privilégié, sans mot de passe, pour `user` seulement. pkexec
+      # `apply <applyMode>` de l'assistant privilégié, sans mot de passe, pour `user` seulement. pkexec
       # fournit `program` (chemin réel) et `command_line` (argv joint par des espaces, chemin tel
       # que passé à pkexec) ; l'assistant refuse tout autre découpage des arguments. Tout le reste
       # retombe sur `auth_admin_keep` (politique du paquet).
@@ -410,7 +428,7 @@ in
           if (action.id == ${builtins.toJSON polkitAction} &&
               subject.user == ${builtins.toJSON cfg.user} &&
               action.lookup("program") == ${builtins.toJSON helperPath} &&
-              action.lookup("command_line") == ${builtins.toJSON "${helperPath} apply switch"}) {
+              action.lookup("command_line") == ${builtins.toJSON "${helperPath} apply ${cfg.applyMode}"}) {
             return polkit.Result.YES;
           }
         });

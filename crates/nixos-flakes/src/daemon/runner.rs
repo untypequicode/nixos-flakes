@@ -450,6 +450,13 @@ fn run_upgrade(io: &JobIo) -> Outcome {
                 .with(Effect::Upgrade(record(UpgradeOutcomeKind::Failed, msg)));
         }
     };
+    let mode = match helper::system_apply_mode() {
+        Ok(m) => m,
+        Err(msg) => {
+            return failed(msg.clone(), None)
+                .with(Effect::Upgrade(record(UpgradeOutcomeKind::Failed, msg)));
+        }
+    };
     io.line(&format!(
         "Mise à niveau de {} (configuration « {} »)",
         target.repo.display(),
@@ -463,6 +470,7 @@ fn run_upgrade(io: &JobIo) -> Outcome {
     let res = upgrade::upgrade_observed(
         &target.repo,
         Privilege::Pkexec,
+        mode,
         &mut |l| io.line(l),
         &mut |e| obs.event(e),
     );
@@ -477,7 +485,7 @@ fn run_upgrade(io: &JobIo) -> Outcome {
                 names: vec![],
             }),
         Ok(UpgradeOutcome::Applied(report)) => {
-            let body = upgrade_body(&report.changes);
+            let body = upgrade::applied_summary(mode, &upgrade_body(&report.changes));
             ok(
                 format!("mise à niveau appliquée : {body}"),
                 json!({ "changes": changes_json(&report.changes) }),

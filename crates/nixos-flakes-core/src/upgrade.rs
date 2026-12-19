@@ -1,5 +1,6 @@
 //! Mise à niveau automatique : mise à jour en utilisateur, puis application par l'assistant
-//! privilégié (qui revient lui-même à la génération précédente si l'activation échoue).
+//! privilégié (qui revient lui-même à la génération précédente si l'activation échoue). En mode
+//! `boot`, la génération est seulement installée pour le prochain démarrage.
 
 use crate::error::{Error, Result};
 use crate::helper::{self, Done, HelperEvent, Mode, Verb};
@@ -17,6 +18,15 @@ pub enum UpgradeOutcome {
     },
 }
 
+/// Complète le résumé d'une mise à niveau réussie : en mode `boot`, rien n'est activé avant le
+/// prochain redémarrage.
+pub fn applied_summary(mode: Mode, body: &str) -> String {
+    match mode {
+        Mode::Boot => format!("{body} (sera appliquée au prochain redémarrage)"),
+        _ => body.to_string(),
+    }
+}
+
 /// Opérations nécessaires, abstraites pour pouvoir les tester.
 pub(crate) trait Backend {
     fn update(
@@ -25,7 +35,9 @@ pub(crate) trait Backend {
         inputs: &[String],
         out: &mut dyn FnMut(&str),
     ) -> Result<UpdateReport>;
-    /// `apply switch` par l'assistant privilégié.
+    /// Mode d'application (`switch` ou `boot`).
+    fn mode(&self) -> Mode;
+    /// `apply <mode>` par l'assistant privilégié.
     fn apply(
         &mut self,
         out: &mut dyn FnMut(&str),
@@ -33,9 +45,12 @@ pub(crate) trait Backend {
     ) -> Result<Done>;
 }
 
-struct Real(Privilege);
+struct Real(Privilege, Mode);
 
 impl Backend for Real {
+    fn mode(&self) -> Mode {
+        self.1
+    }
     fn update(
         &mut self,
         repo: &Path,
@@ -50,19 +65,20 @@ impl Backend for Real {
         out: &mut dyn FnMut(&str),
         observe: &mut dyn FnMut(HelperEvent<'_>),
     ) -> Result<Done> {
-        helper::run_observed(&Verb::Apply(Mode::Switch), self.0, None, out, observe)
+        helper::run_observed(&Verb::Apply(self.1), self.0, None, out, observe)
     }
 }
 
 /// Met à jour `repo` (le dépôt système que l'assistant applique) et, si des inputs ont changé,
-/// demande à l'assistant privilégié `apply switch`. En cas d'échec (y compris un retour arrière
+/// demande à l'assistant privilégié `apply <mode>`. En cas d'échec (y compris un retour arrière
 /// effectué par l'assistant), le `flake.lock` d'origine est restauré.
 pub fn upgrade(
     repo: &Path,
     privilege: Privilege,
+    mode: Mode,
     out: &mut dyn FnMut(&str),
 ) -> Result<UpgradeOutcome> {
-    upgrade_inputs(repo, &[], privilege, out)
+    upgrade_inputs(repo, &[], privilege, mode, out)
 }
 
 /// Comme [`upgrade`], en transmettant les événements bruts de l'assistant à `observe`
@@ -70,11 +86,12 @@ pub fn upgrade(
 pub fn upgrade_observed(
     repo: &Path,
     privilege: Privilege,
+    mode: Mode,
     out: &mut dyn FnMut(&str),
     observe: &mut dyn FnMut(HelperEvent<'_>),
 ) -> Result<UpgradeOutcome> {
     let _lock = crate::repo_lock::acquire(repo)?;
-    upgrade_with(&mut Real(privilege), repo, &[], out, observe)
+    upgrade_with(&mut Real(privilege, mode), repo, &[], out, observe)
 }
 
 /// Comme `upgrade`, limité aux inputs `inputs` (vide = tous). En cas d'échec
@@ -83,12 +100,13 @@ pub fn upgrade_inputs(
     repo: &Path,
     inputs: &[String],
     privilege: Privilege,
+    mode: Mode,
     out: &mut dyn FnMut(&str),
 ) -> Result<UpgradeOutcome> {
     // Verrou pris une seule fois pour toute la séquence ; `Real` appelle les
     // variantes sans verrou de `nix` (sinon auto-blocage).
     let _lock = crate::repo_lock::acquire(repo)?;
-    upgrade_with(&mut Real(privilege), repo, inputs, out, &mut |_| {})
+    upgrade_with(&mut Real(privilege, mode), repo, inputs, out, &mut |_| {})
 }
 
 fn restore_lock(path: &Path, backup: &Option<Vec<u8>>) -> Result<()> {
@@ -142,7 +160,10 @@ pub(crate) fn upgrade_with(
         return Ok(UpgradeOutcome::AlreadyUpToDate);
     }
 
-    out("Application de la configuration…");
+    out(match backend.mode() {
+        Mode::Boot => "Installation de la configuration pour le prochain démarrage…",
+        _ => "Application de la configuration…",
+    });
     let failure = match backend.apply(out, observe) {
         Ok(Done::Ok) => return Ok(UpgradeOutcome::Applied(report)),
         Ok(Done::RolledBack(reason)) => {
@@ -179,6 +200,7 @@ mod tests {
         changes: usize,
         update_ok: bool,
         apply: Option<Result<Done>>,
+        mode: Mode,
         calls: Vec<&'static str>,
     }
 
@@ -187,6 +209,7 @@ mod tests {
             new_lock: "NOUVEAU",
             changes,
             update_ok: true,
+            mode: Mode::Switch,
             apply: Some(apply),
             calls: vec![],
         }
@@ -201,6 +224,9 @@ mod tests {
     }
 
     impl Backend for Fake {
+        fn mode(&self) -> Mode {
+            self.mode
+        }
         fn update(
             &mut self,
             repo: &Path,
@@ -262,6 +288,39 @@ mod tests {
         assert!(matches!(r, UpgradeOutcome::Applied(ref rep) if rep.changes.len() == 2));
         assert_eq!(f.calls, ["update", "apply"]);
         assert_eq!(lock(&d), "NOUVEAU");
+    }
+
+    #[test]
+    fn boot_mode_announces_next_restart_and_restores_lock_on_failure() {
+        let d = repo_with_lock("ORIGINE");
+        let mut f = fake(1, Ok(Done::Ok));
+        f.mode = Mode::Boot;
+        let mut lines = Vec::new();
+        let r = upgrade_with(
+            &mut f,
+            d.path(),
+            &[],
+            &mut |l| lines.push(l.to_string()),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(matches!(r, UpgradeOutcome::Applied(_)));
+        assert!(lines.iter().any(|l| l.contains("prochain démarrage")));
+        assert_eq!(lock(&d), "NOUVEAU");
+        assert_eq!(
+            applied_summary(Mode::Boot, "a, b"),
+            "a, b (sera appliquée au prochain redémarrage)"
+        );
+        assert_eq!(applied_summary(Mode::Switch, "a, b"), "a, b");
+
+        // Échec : le verrou d'origine est restauré, sans autre action.
+        let d = repo_with_lock("ORIGINE");
+        let mut f = fake(1, Ok(Done::RolledBack("bootloader".into())));
+        f.mode = Mode::Boot;
+        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(matches!(r, UpgradeOutcome::RolledBack { .. }));
+        assert_eq!(f.calls, ["update", "apply"]);
+        assert_eq!(lock(&d), "ORIGINE");
     }
 
     #[test]

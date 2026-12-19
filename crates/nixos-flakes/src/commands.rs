@@ -776,12 +776,25 @@ fn upgrade_cmd(config: &Config, notify_desktop: bool, opts: PrivOpts) -> CmdResu
             return Err(f);
         }
     };
+    let mode = match helper::system_apply_mode() {
+        Ok(m) => m,
+        Err(msg) => {
+            write_record(UpgradeOutcomeKind::Failed, msg.clone());
+            notify_failure(&msg);
+            return Err(Failure::new(msg));
+        }
+    };
     warn_if_target_differs(config, &target);
     if !confirm_action(
         opts.yes,
         &format!(
-            "Mettre à niveau {} et appliquer la configuration « {} » ?",
+            "Mettre à niveau {} et {} la configuration « {} » ?",
             target.repo.display(),
+            if mode == Mode::Boot {
+                "installer pour le prochain démarrage"
+            } else {
+                "appliquer"
+            },
             target.attr
         ),
     ) {
@@ -793,14 +806,14 @@ fn upgrade_cmd(config: &Config, notify_desktop: bool, opts: PrivOpts) -> CmdResu
     if let Some(r) = via_daemon(opts, json!({ "kind": "upgrade" }))? {
         return r;
     }
-    match upgrade::upgrade(&target.repo, privilege(opts), &mut stream_to_stderr) {
+    match upgrade::upgrade(&target.repo, privilege(opts), mode, &mut stream_to_stderr) {
         Ok(UpgradeOutcome::AlreadyUpToDate) => {
             write_record(UpgradeOutcomeKind::UpToDate, "tout est à jour".into());
             info("Tout est à jour.");
             Ok(ExitCode::SUCCESS)
         }
         Ok(UpgradeOutcome::Applied(report)) => {
-            let body = upgrade_body(&report.changes);
+            let body = upgrade::applied_summary(mode, &upgrade_body(&report.changes));
             info(&format!("Mise à niveau appliquée : {body}."));
             write_record(UpgradeOutcomeKind::Applied, body.clone());
             if notify_desktop {

@@ -124,6 +124,8 @@
                 systemRepo.owner = "alice";
               };
               # Sans tableau de bord : le démon sert seulement l'API.
+              # Application au prochain démarrage : règle polkit sur `apply boot` seulement.
+              boot = mkEval { applyMode = "boot"; };
               nodash = mkEval { dashboard.package = null; };
               # Ancienne option de la GUI : ignorée avec un avertissement, jamais bloquante.
               oldgui = mkEval { gui.enable = true; };
@@ -189,13 +191,21 @@
                   !(defaults.config.systemd.services ? nixos-flakes-upgrade)
                   && !(defaults.config.systemd.timers ? nixos-flakes-upgrade)
                 ) "plus de service root de mise à niveau";
-                # Règle polkit : `apply switch` de l'assistant, pour alice seulement.
+                # Règle polkit : `apply <mode>` de l'assistant, pour alice seulement.
                 assert lib.assertMsg defaults.config.security.polkit.enable "polkit activé";
                 # NixOS 26.11 : l'enveloppe setuid de pkexec n'est plus installée par défaut.
                 assert lib.assertMsg defaults.config.security.wrappers.pkexec.enable "enveloppe setuid de pkexec";
                 assert lib.assertMsg (lib.hasInfix ''"${helperOf defaults} apply switch"'' (
                   polkitRule defaults
                 )) "règle : command_line exacte";
+                assert lib.assertMsg (lib.hasInfix ''apply_mode = "switch"'' (
+                  etc defaults
+                )) "apply_mode par défaut";
+                assert lib.assertMsg (lib.hasInfix ''apply_mode = "boot"'' (etc boot)) "apply_mode boot écrit";
+                assert lib.assertMsg (
+                  lib.hasInfix ''"${helperOf boot} apply boot"'' (polkitRule boot)
+                  && !lib.hasInfix "apply switch" (polkitRule boot)
+                ) "règle boot : command_line exacte, sans apply switch";
                 assert lib.assertMsg (lib.hasInfix ''action.lookup("program") == "${helperOf defaults}"'' (
                   polkitRule defaults
                 )) "règle : programme exact";
