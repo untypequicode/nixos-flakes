@@ -2,6 +2,7 @@
 self:
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -270,7 +271,16 @@ in
       # Le paquet dans le profil système lie sa politique polkit
       # (/run/current-system/sw/share/polkit-1/actions) ; pkexec vient de polkit.
       environment.systemPackages = [ cfg.package ];
-      security.polkit.enable = true;
+      security.polkit = {
+        enable = true;
+      }
+      # Depuis NixOS 26.11, l'enveloppe setuid de pkexec n'est plus installée par défaut : sans
+      # elle, pkexec ne peut pas élever les droits et l'assistant privilégié est injoignable
+      # (`/run/wrappers/bin/pkexec` absent). Option absente des nixpkgs plus anciens, où
+      # l'enveloppe est toujours là.
+      // lib.optionalAttrs (options.security.polkit ? enablePkexecWrapper) {
+        enablePkexecWrapper = true;
+      };
     })
 
     (lib.mkIf cfg.enable {

@@ -234,6 +234,18 @@ fn repo_checks(
                 },
                 None,
             ));
+        } else if ctx.uid != 0 && is_writable(repo) {
+            // Configuration par défaut du module (`/etc/nixos` à root, ACL de
+            // `systemRepo.owner` et `safe.directory`) : rien à signaler.
+            v.push(Check::new(
+                Level::Ok,
+                "propriétaire du dépôt",
+                format!(
+                    "{} ; votre utilisateur peut y écrire (ACL, par exemple celle de `services.nixos-flakes.systemRepo.owner`)",
+                    user_name(owner)
+                ),
+                None,
+            ));
         } else {
             v.push(Check::new(
                 Level::Warn,
@@ -368,6 +380,25 @@ fn helper_check(resolved: Result<PathBuf, String>) -> Check {
     }
 }
 
+/// Vrai si `p` est setuid root (pkexec ne peut élever les droits qu'ainsi).
+fn is_setuid_root(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o4000 != 0)
+}
+
+/// pkexec trouvé mais sans le bit setuid root : toute élévation par pkexec échoue (NixOS 26.11
+/// n'installe plus l'enveloppe `/run/wrappers/bin/pkexec` par défaut).
+fn pkexec_setuid_check(p: &Path) -> Option<Check> {
+    (!is_setuid_root(p)).then(|| {
+        Check::new(
+            Level::Fail,
+            "pkexec setuid",
+            format!("{} n'est pas setuid root : pkexec ne peut pas élever les droits", p.display()),
+            Some("activez `security.polkit.enablePkexecWrapper = true;` (le module NixOS de nixos-flakes le fait) puis reconstruisez."),
+        )
+    })
+}
+
 /// Politique polkit de l'assistant.
 fn polkit_check(policy: &Path) -> Check {
     if policy.is_file() {
@@ -419,8 +450,12 @@ pub fn run(config_path: &Path) -> Vec<Check> {
             "installez git (nécessaire à la lecture des flakes et à la synchronisation).",
         ),
     ];
-    let has_pkexec = find_program("pkexec", &dirs).is_some();
+    let pkexec = find_program("pkexec", &dirs);
     let has_sudo = find_program("sudo", &dirs).is_some();
+    if let Some(c) = pkexec.as_deref().and_then(pkexec_setuid_check) {
+        checks.push(c);
+    }
+    let has_pkexec = pkexec.as_deref().is_some_and(is_setuid_root);
     checks.push(match (has_pkexec, has_sudo) {
         (true, true) => Check::new(Level::Ok, "pkexec / sudo", "pkexec et sudo présents", None),
         (true, false) => Check::new(
@@ -617,25 +652,39 @@ mod tests {
 
     #[test]
     fn repo_checks_foreign_owner_and_missing_attr_warn() {
+        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("flake.nix"), "{}").unwrap();
         let here = sys(d.path(), SystemRepoSource::Env, Some("laptop"));
         // un autre uid que le propriétaire réel et non root
         let other = if my_uid() == 4242 { 4243 } else { 4242 };
+        let owner_check = |c: &[Check]| {
+            c.iter()
+                .find(|x| x.name == "propriétaire du dépôt")
+                .unwrap()
+                .clone()
+        };
+        // Accessible en écriture (cas de l'ACL `systemRepo.owner` sur un dépôt root) : ✓.
         let c = repo_checks(Some(&here), None, &ctx(other));
-        let owner = c
-            .iter()
-            .find(|x| x.name == "propriétaire du dépôt")
-            .unwrap();
+        assert_eq!(owner_check(&c).level, Level::Ok, "{c:?}");
+        let cfg = c.iter().find(|x| x.name == "configuration NixOS").unwrap();
+        assert_eq!(cfg.level, Level::Warn);
+        assert!(cfg.detail.contains("laptop"));
+        // Ni propriétaire ni droit d'écriture : ⚠ avec piste.
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = is_writable(d.path());
+        let c = repo_checks(Some(&here), None, &ctx(other));
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            return; // root : les droits ne s'appliquent pas
+        }
+        let owner = owner_check(&c);
         assert_eq!(owner.level, Level::Warn);
         assert!(owner
             .hint
             .as_deref()
             .unwrap()
             .contains(&d.path().display().to_string()));
-        let cfg = c.iter().find(|x| x.name == "configuration NixOS").unwrap();
-        assert_eq!(cfg.level, Level::Warn);
-        assert!(cfg.detail.contains("laptop"));
     }
 
     #[test]
@@ -667,6 +716,19 @@ mod tests {
         assert!(text.contains("✗ b : cassé\n    piste : réparez"));
         assert!(!render(&checks, false, true).contains("✓"));
         assert!(has_failure(&checks));
+    }
+
+    #[test]
+    fn pkexec_without_setuid_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("pkexec");
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c = pkexec_setuid_check(&p).expect("non setuid");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.hint.as_deref().unwrap().contains("enablePkexecWrapper"));
+        assert!(!is_setuid_root(&p));
     }
 
     #[test]

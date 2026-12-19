@@ -54,6 +54,10 @@
         in
         buildFor.${system}.checks
         // extensionsFor.${system}.checks
+        # Test d'intégration en machine virtuelle (KVM) : voir nix/vm-test.nix.
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          vm = import ./nix/vm-test.nix { inherit pkgs self; };
+        }
         // {
           # Formatage de tous les .nix (même formateur que `nix fmt`).
           nixfmt =
@@ -185,6 +189,8 @@
                 ) "plus de service root de mise à niveau";
                 # Règle polkit : `apply switch` de l'assistant, pour alice seulement.
                 assert lib.assertMsg defaults.config.security.polkit.enable "polkit activé";
+                # NixOS 26.11 : l'enveloppe setuid de pkexec n'est plus installée par défaut.
+                assert lib.assertMsg defaults.config.security.wrappers.pkexec.enable "enveloppe setuid de pkexec";
                 assert lib.assertMsg (lib.hasInfix ''"${helperOf defaults} apply switch"'' (
                   polkitRule defaults
                 )) "règle : command_line exacte";
