@@ -24,6 +24,12 @@ pub struct Config {
     pub ignored: BTreeSet<PathBuf>,
     /// Intervalle de vérification, en minutes (défaut : 60).
     pub check_interval_minutes: u32,
+    /// Port du tableau de bord choisi par l'utilisateur. Absent : clé `dashboard_port` des
+    /// défauts système, sinon 7319 (voir [`Config::dashboard_port_resolved`]).
+    pub dashboard_port: Option<u16>,
+    /// Commande du navigateur pour `nixos-flakes open` (découpée comme un shell, sans shell ;
+    /// l'URL est ajoutée en dernier argument). Absent : `xdg-open`.
+    pub browser_command: Option<String>,
 }
 
 /// Rôle d'un dépôt flake vis-à-vis de l'utilisateur.
@@ -58,6 +64,8 @@ impl Default for Config {
             tracked: BTreeSet::new(),
             ignored: BTreeSet::new(),
             check_interval_minutes: 60,
+            dashboard_port: None,
+            browser_command: None,
         }
     }
 }
@@ -116,6 +124,37 @@ pub struct SystemRepo {
 struct SystemDefaults {
     system_repo: Option<PathBuf>,
     system_attr: Option<String>,
+    dashboard_port: Option<u16>,
+}
+
+/// Origine du port du tableau de bord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortSource {
+    /// `dashboard_port` de la configuration utilisateur.
+    User,
+    /// `dashboard_port` du fichier de défauts système (module NixOS).
+    SystemDefault,
+    /// Valeur intégrée (7319).
+    Default,
+}
+
+fn defaults_file_path() -> PathBuf {
+    non_empty(std::env::var_os(ENV_SYSTEM_DEFAULTS))
+        .map_or_else(|| PathBuf::from(SYSTEM_DEFAULTS_PATH), PathBuf::from)
+}
+
+/// `dashboard_port` du fichier de défauts système, s'il est lisible.
+pub fn system_dashboard_port() -> Option<u16> {
+    system_dashboard_port_in(&defaults_file_path())
+}
+
+fn system_dashboard_port_in(path: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str::<SystemDefaults>(&text)
+        .ok()?
+        .dashboard_port
+        .filter(|p| *p != 0)
 }
 
 fn non_empty(v: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
@@ -158,8 +197,7 @@ fn resolve_defaults(
 /// d'environnement, puis fichier de défauts système, puis `/etc/nixos`
 /// (seulement s'il contient `flake.nix`).
 pub fn default_system_repo() -> Option<SystemRepo> {
-    let defaults = non_empty(std::env::var_os(ENV_SYSTEM_DEFAULTS))
-        .map_or_else(|| PathBuf::from(SYSTEM_DEFAULTS_PATH), PathBuf::from);
+    let defaults = defaults_file_path();
     resolve_defaults(
         non_empty(std::env::var_os(ENV_SYSTEM_REPO)).map(PathBuf::from),
         non_empty(std::env::var_os(ENV_SYSTEM_ATTR)).and_then(|a| a.into_string().ok()),
@@ -305,6 +343,11 @@ impl Config {
                 r
             }),
         }
+    }
+
+    /// Port du tableau de bord : configuration utilisateur, sinon défauts système, sinon 7319.
+    pub fn dashboard_port_resolved(&self) -> (u16, PortSource) {
+        resolve_port(self.dashboard_port, system_dashboard_port())
     }
 
     /// Comme [`Config::system_repo_resolved`], avec une erreur claire et une piste.
@@ -561,5 +604,56 @@ mod tests {
         let mut cfg = empty();
         cfg.set_role(&link, Role::Tracked);
         assert_eq!(cfg.role(&real), Role::Tracked);
+    }
+}
+
+/// Résolution pure du port (utilisateur, défaut système, 7319).
+pub fn resolve_port(user: Option<u16>, system: Option<u16>) -> (u16, PortSource) {
+    match (user.filter(|p| *p != 0), system.filter(|p| *p != 0)) {
+        (Some(p), _) => (p, PortSource::User),
+        (None, Some(p)) => (p, PortSource::SystemDefault),
+        (None, None) => (crate::dashboard::DEFAULT_PORT, PortSource::Default),
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn port_priority() {
+        assert_eq!(
+            resolve_port(Some(8000), Some(9000)),
+            (8000, PortSource::User)
+        );
+        assert_eq!(
+            resolve_port(None, Some(9000)),
+            (9000, PortSource::SystemDefault)
+        );
+        assert_eq!(resolve_port(Some(0), None), (7319, PortSource::Default));
+    }
+
+    #[test]
+    fn system_port_is_read_from_defaults_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "system_repo = \"/etc/nixos\"\ndashboard_port = 7400\n").unwrap();
+        assert_eq!(system_dashboard_port_in(&p), Some(7400));
+        std::fs::write(&p, "system_repo = \"/etc/nixos\"\n").unwrap();
+        assert_eq!(system_dashboard_port_in(&p), None);
+        assert_eq!(system_dashboard_port_in(&d.path().join("absent")), None);
+    }
+
+    #[test]
+    fn new_keys_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("c.toml");
+        let c = Config {
+            dashboard_port: Some(7400),
+            browser_command: Some("firefox --new-window".into()),
+            ..Config::default()
+        };
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap(), c);
     }
 }

@@ -1,8 +1,6 @@
-//! Icône de l'application : rendu procédural (distance à des segments, bord lissé).
+//! Icône de la zone de notification : rendu procédural (distance à des segments, bord lissé).
 //!
-//! Même dessin que `assets/icons/nixos-flakes-gui.svg` : flocon à six branches
-//! à chevrons, blanc sur un carré arrondi dégradé. Pour la zone de notification,
-//! le flocon est seul, agrandi, et prend la couleur de l'état.
+//! Flocon à six branches à chevrons, seul, qui prend la couleur de l'état.
 
 use std::f32::consts::PI;
 
@@ -55,12 +53,6 @@ fn flake_sd(px: f32, py: f32, segs: &[Seg], width: f32) -> f32 {
         - width / 2.0
 }
 
-fn round_rect_sd(px: f32, py: f32, half: f32, radius: f32) -> f32 {
-    let qx = (px - C).abs() - (half - radius);
-    let qy = (py - C).abs() - (half - radius);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
-}
-
 /// Couverture d'un pixel (`px` unités de large) à partir d'une distance signée.
 fn cover(sd: f32, px: f32) -> f32 {
     (0.5 - sd / px).clamp(0.0, 1.0)
@@ -105,22 +97,6 @@ fn render(size: usize, f: impl Fn(f32, f32, f32) -> [f32; 4]) -> Vec<u8> {
     out
 }
 
-/// Icône de l'application en RGBA (`size`×`size`).
-pub fn app_rgba(size: usize) -> Vec<u8> {
-    let segs = flake_segments(84.0);
-    let (c0, c1) = (hex(0x52, 0x77, 0xc3), hex(0x7e, 0xba, 0xe4));
-    render(size, |x, y, px| {
-        let t = (((x - 16.0) + (y - 16.0)) / 448.0).clamp(0.0, 1.0);
-        let bg = [
-            c0[0] + (c1[0] - c0[0]) * t,
-            c0[1] + (c1[1] - c0[1]) * t,
-            c0[2] + (c1[2] - c0[2]) * t,
-        ];
-        let base = over([0.0; 4], bg, cover(round_rect_sd(x, y, 112.0, 52.0), px));
-        over(base, [1.0; 3], cover(flake_sd(x, y, &segs, 12.0), px))
-    })
-}
-
 /// Flocon seul, à la couleur `color` (RGB), en RGBA (`size`×`size`) : icône de notification.
 pub fn flake_rgba(color: [u8; 3], size: usize) -> Vec<u8> {
     let segs = flake_segments(120.0);
@@ -143,16 +119,6 @@ pub fn flake_argb(color: [u8; 3], size: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn app_buffer_and_pixels() {
-        let d = app_rgba(64);
-        assert_eq!(d.len(), 64 * 64 * 4);
-        let mid = (32 * 64 + 32) * 4;
-        assert_eq!(d[mid + 3], 255);
-        // Coin hors du carré arrondi : transparent.
-        assert_eq!(d[3], 0);
-    }
 
     #[test]
     fn flake_argb_layout() {

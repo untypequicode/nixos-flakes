@@ -80,7 +80,7 @@ fn timeout_error(program: &str, args: &[&str], timeout: Duration) -> Error {
 /// Lance la commande ; réessaie quelques fois sur `ETXTBSY` : un exécutable
 /// tout juste écrit reste « occupé » tant qu'un fork concurrent (autre thread)
 /// garde une copie du descripteur d'écriture avant son exec.
-fn spawn_retry(cmd: &mut Command, program: &str) -> Result<Child> {
+pub(crate) fn spawn_retry(cmd: &mut Command, program: &str) -> Result<Child> {
     let mut tries = 0;
     loop {
         match cmd.spawn() {
@@ -98,6 +98,41 @@ fn spawn_retry(cmd: &mut Command, program: &str) -> Result<Child> {
 fn kill_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Délai entre SIGTERM et SIGKILL lors d'une annulation.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// Dans une portée d'annulation, l'enfant a son propre groupe de processus : l'annulation
+/// vise alors tout le groupe (nix, git et leurs enfants).
+fn prepare_cancellable(cmd: &mut Command) {
+    if crate::cancel::active() {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+}
+
+/// Si l'annulation est demandée : SIGTERM au groupe, SIGKILL après [`CANCEL_GRACE`], et
+/// `Error::Cancelled`.
+fn cancel_if_requested(child: &mut Child) -> Result<()> {
+    if !crate::cancel::requested() {
+        return Ok(());
+    }
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+    }
+    let deadline = Instant::now() + CANCEL_GRACE;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return Err(Error::Cancelled);
+        }
+        thread::sleep(POLL);
+    }
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    kill_child(child);
+    Err(Error::Cancelled)
 }
 
 /// Lance `program` et renvoie sa sortie brute (sans erreur si code non nul),
@@ -135,6 +170,7 @@ pub(crate) fn output_timeout(
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
+    prepare_cancellable(&mut cmd);
     let mut child = spawn_retry(&mut cmd, program)?;
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
     if let Some(s) = child.stdout.take() {
@@ -151,6 +187,7 @@ pub(crate) fn output_timeout(
             Ok(None) => {}
             Err(e) => return Err(spawn_error(program, e)),
         }
+        cancel_if_requested(&mut child)?;
         if Instant::now() >= deadline {
             kill_child(&mut child);
             return Err(timeout_error(program, args, timeout));
@@ -238,6 +275,7 @@ pub(crate) fn run_env_timeout(
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
+    prepare_cancellable(&mut cmd);
     let mut child = spawn_retry(&mut cmd, program)?;
 
     let (tx, rx) = mpsc::channel::<String>();
@@ -274,6 +312,7 @@ pub(crate) fn run_env_timeout(
             Ok(None) => {}
             Err(e) => return Err(spawn_error(program, e)),
         }
+        cancel_if_requested(&mut child)?;
         if Instant::now() >= deadline {
             kill_child(&mut child);
             return Err(timeout_error(program, args, timeout));

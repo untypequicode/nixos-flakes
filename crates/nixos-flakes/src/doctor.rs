@@ -3,6 +3,7 @@
 use crate::dbus;
 use crate::ui::{paint, Style};
 use nixos_flakes_core::config::{self, Config, SystemRepo, SystemRepoSource, SYSTEM_REPO_HINT};
+use nixos_flakes_core::helper;
 use nixos_flakes_core::token::{self, Source};
 use std::path::{Path, PathBuf};
 
@@ -227,10 +228,22 @@ fn repo_checks(
                 Level::Ok,
                 "propriétaire du dépôt",
                 if owner == ctx.uid {
-                    "votre utilisateur : mise à jour, validation et synchronisation sans élévation (seul « nixos-rebuild switch » élève)".to_string()
+                    "votre utilisateur : mise à jour, validation et synchronisation sans élévation (seule l'application passe par l'assistant privilégié)".to_string()
                 } else {
                     format!("{} (vous êtes root)", user_name(owner))
                 },
+                None,
+            ));
+        } else if ctx.uid != 0 && is_writable(repo) {
+            // Configuration par défaut du module (`/etc/nixos` à root, ACL de
+            // `systemRepo.owner` et `safe.directory`) : rien à signaler.
+            v.push(Check::new(
+                Level::Ok,
+                "propriétaire du dépôt",
+                format!(
+                    "{} ; votre utilisateur peut y écrire (ACL, par exemple celle de `services.nixos-flakes.systemRepo.owner`)",
+                    user_name(owner)
+                ),
                 None,
             ));
         } else {
@@ -243,6 +256,33 @@ fn repo_checks(
                 ),
                 Some(format!(
                     "ajoutez `services.nixos-flakes.systemRepo.owner = \"<utilisateur>\";` (avec `flakePath`/`systemRepo.path` = {}) ou changez le propriétaire : sudo chown -R $USER {}",
+                    repo.display(),
+                    repo.display()
+                ).as_str()),
+            ));
+        }
+    }
+
+    // Écriture : `nix flake update` écrit flake.lock par fichier temporaire puis renommage,
+    // il faut donc pouvoir créer des fichiers dans le dossier (ACL et masque compris).
+    if ctx.uid != 0 {
+        if is_writable(repo) {
+            v.push(Check::new(
+                Level::Ok,
+                "écriture dans le dépôt système",
+                "votre utilisateur peut créer des fichiers dans le dépôt",
+                None,
+            ));
+        } else {
+            v.push(Check::new(
+                Level::Fail,
+                "écriture dans le dépôt système",
+                format!(
+                    "impossible de créer des fichiers dans {} (droits ou masque d'ACL) : la mise à jour et la mise à niveau automatique échoueront",
+                    repo.display()
+                ),
+                Some(format!(
+                    "définissez `services.nixos-flakes.systemRepo.owner = \"<utilisateur>\";` (l'ACL posée inclut le masque `m::rwX`) puis reconstruisez, ou corrigez à la main : sudo setfacl -R -m u:$USER:rwX,m::rwX {} ; « getfacl {} » montre le masque.",
                     repo.display(),
                     repo.display()
                 ).as_str()),
@@ -285,7 +325,7 @@ fn repo_checks(
                     Level::Warn,
                     "cohérence du dépôt système",
                     format!(
-                        "la configuration utilisateur ({}) diffère du défaut {} ({}) : la CLI et l'interface utilisent le premier, la mise à niveau automatique le second",
+                        "la configuration utilisateur ({}) diffère du défaut {} ({}) : la CLI et le tableau de bord mettent à jour le premier, mais l'assistant privilégié (application, mise à niveau automatique) applique toujours le second",
                         sys.path.display(),
                         def.source.label(),
                         def.path.display()
@@ -311,6 +351,88 @@ fn repo_checks(
     v
 }
 
+/// Vrai si l'utilisateur courant peut créer des fichiers dans `dir` (`access(W_OK|X_OK)`,
+/// qui tient compte des ACL et de leur masque).
+fn is_writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` est une chaîne C valide pendant l'appel.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// Assistant privilégié : chemin résolu et exécutable.
+fn helper_check(resolved: Result<PathBuf, String>) -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let name = "assistant privilégié";
+    match resolved {
+        Ok(p) if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) => {
+            Check::new(Level::Ok, name, p.display().to_string(), None)
+        }
+        Ok(p) => Check::new(
+            Level::Fail,
+            name,
+            format!("{} absent ou non exécutable", p.display()),
+            Some("reconstruisez le système (le chemin vient de /etc/nixos-flakes/config.toml ou de NIXOS_FLAKES_HELPER)."),
+        ),
+        Err(e) => Check::new(Level::Fail, name, e.lines().next().unwrap_or_default().to_string(), Some(helper::HELPER_HINT)),
+    }
+}
+
+/// Vrai si `p` est setuid root (pkexec ne peut élever les droits qu'ainsi).
+fn is_setuid_root(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o4000 != 0)
+}
+
+/// pkexec trouvé mais sans le bit setuid root : toute élévation par pkexec échoue (NixOS 26.11
+/// n'installe plus l'enveloppe `/run/wrappers/bin/pkexec` par défaut).
+fn pkexec_setuid_check(p: &Path) -> Option<Check> {
+    (!is_setuid_root(p)).then(|| {
+        Check::new(
+            Level::Fail,
+            "pkexec setuid",
+            format!("{} n'est pas setuid root : pkexec ne peut pas élever les droits", p.display()),
+            Some("activez `security.polkit.enablePkexecWrapper = true;` (le module NixOS de nixos-flakes le fait) puis reconstruisez."),
+        )
+    })
+}
+
+/// Politique polkit de l'assistant.
+fn polkit_check(policy: &Path) -> Check {
+    if policy.is_file() {
+        Check::new(
+            Level::Ok,
+            "politique polkit",
+            policy.display().to_string(),
+            None,
+        )
+    } else {
+        Check::new(
+            Level::Warn,
+            "politique polkit",
+            format!("{} absente : pkexec demandera le mot de passe administrateur générique", policy.display()),
+            Some("ajoutez le paquet à environment.systemPackages avec security.polkit.enable (le module NixOS le fait)."),
+        )
+    }
+}
+
+/// Zone de notification (StatusNotifierWatcher) sur le bus de session.
+fn tray_check(present: Result<bool, String>) -> Check {
+    let name = "zone de notification";
+    match present {
+        Ok(true) => Check::new(Level::Ok, name, "StatusNotifierWatcher présent", None),
+        Ok(false) => Check::new(
+            Level::Warn,
+            name,
+            "pas de zone de notification ; le tableau de bord reste accessible via nixos-flakes open",
+            None,
+        ),
+        Err(e) => Check::new(Level::Warn, name, e, None),
+    }
+}
+
 /// Exécute tous les contrôles.
 pub fn run(config_path: &Path) -> Vec<Check> {
     let dirs = search_dirs(std::env::var("PATH").ok().as_deref());
@@ -328,8 +450,12 @@ pub fn run(config_path: &Path) -> Vec<Check> {
             "installez git (nécessaire à la lecture des flakes et à la synchronisation).",
         ),
     ];
-    let has_pkexec = find_program("pkexec", &dirs).is_some();
+    let pkexec = find_program("pkexec", &dirs);
     let has_sudo = find_program("sudo", &dirs).is_some();
+    if let Some(c) = pkexec.as_deref().and_then(pkexec_setuid_check) {
+        checks.push(c);
+    }
+    let has_pkexec = pkexec.as_deref().is_some_and(is_setuid_root);
     checks.push(match (has_pkexec, has_sudo) {
         (true, true) => Check::new(Level::Ok, "pkexec / sudo", "pkexec et sudo présents", None),
         (true, false) => Check::new(
@@ -353,6 +479,10 @@ pub fn run(config_path: &Path) -> Vec<Check> {
             ),
         ),
     });
+    checks.push(helper_check(
+        helper::helper_path().map_err(|e| e.to_string()),
+    ));
+    checks.push(polkit_check(Path::new(helper::POLKIT_POLICY)));
     checks.push(tool_check(
         "notify-send",
         &dirs,
@@ -384,16 +514,42 @@ pub fn run(config_path: &Path) -> Vec<Check> {
 
     checks.push(token_check(&token::source()));
 
-    checks.push(match dbus::query_daemon() {
-        Ok(_) => Check::new(Level::Ok, "démon", "joignable sur D-Bus", None),
-        Err(e) => Check::new(
+    checks.push(daemon_check(
+        dbus::daemon_running(),
+        crate::client::Client::connect().map(|c| c.base_url().to_string()),
+    ));
+    checks.push(tray_check(dbus::sni_watcher_present()));
+    checks
+}
+
+/// Démon : nom de bus tenu et tableau de bord (HTTP) joignable.
+fn daemon_check(running: Result<bool, String>, dashboard: Option<String>) -> Check {
+    match (running, dashboard) {
+        (_, Some(url)) => Check::new(
+            Level::Ok,
+            "démon",
+            format!("joignable, tableau de bord sur {url}"),
+            None,
+        ),
+        (Ok(true), None) => Check::new(
+            Level::Warn,
+            "démon",
+            "lancé, mais son tableau de bord ne répond pas (port occupé ?)",
+            Some("« journalctl --user -u nixos-flakes-daemon » donne la cause ; changez dashboard_port si le port est pris."),
+        ),
+        (Ok(false), None) => Check::new(
+            Level::Warn,
+            "démon",
+            "non lancé",
+            Some("lancez « nixos-flakes daemon » (ou activez le service de session du module NixOS)."),
+        ),
+        (Err(e), None) => Check::new(
             Level::Warn,
             "démon",
             e,
             Some("lancez « nixos-flakes daemon » (ou activez le service de session du module NixOS)."),
         ),
-    });
-    checks
+    }
 }
 
 /// Vrai si une ligne est en échec (code de sortie 1).
@@ -496,25 +652,39 @@ mod tests {
 
     #[test]
     fn repo_checks_foreign_owner_and_missing_attr_warn() {
+        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("flake.nix"), "{}").unwrap();
         let here = sys(d.path(), SystemRepoSource::Env, Some("laptop"));
         // un autre uid que le propriétaire réel et non root
         let other = if my_uid() == 4242 { 4243 } else { 4242 };
+        let owner_check = |c: &[Check]| {
+            c.iter()
+                .find(|x| x.name == "propriétaire du dépôt")
+                .unwrap()
+                .clone()
+        };
+        // Accessible en écriture (cas de l'ACL `systemRepo.owner` sur un dépôt root) : ✓.
         let c = repo_checks(Some(&here), None, &ctx(other));
-        let owner = c
-            .iter()
-            .find(|x| x.name == "propriétaire du dépôt")
-            .unwrap();
+        assert_eq!(owner_check(&c).level, Level::Ok, "{c:?}");
+        let cfg = c.iter().find(|x| x.name == "configuration NixOS").unwrap();
+        assert_eq!(cfg.level, Level::Warn);
+        assert!(cfg.detail.contains("laptop"));
+        // Ni propriétaire ni droit d'écriture : ⚠ avec piste.
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = is_writable(d.path());
+        let c = repo_checks(Some(&here), None, &ctx(other));
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            return; // root : les droits ne s'appliquent pas
+        }
+        let owner = owner_check(&c);
         assert_eq!(owner.level, Level::Warn);
         assert!(owner
             .hint
             .as_deref()
             .unwrap()
             .contains(&d.path().display().to_string()));
-        let cfg = c.iter().find(|x| x.name == "configuration NixOS").unwrap();
-        assert_eq!(cfg.level, Level::Warn);
-        assert!(cfg.detail.contains("laptop"));
     }
 
     #[test]
@@ -549,8 +719,67 @@ mod tests {
     }
 
     #[test]
+    fn pkexec_without_setuid_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("pkexec");
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c = pkexec_setuid_check(&p).expect("non setuid");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.hint.as_deref().unwrap().contains("enablePkexecWrapper"));
+        assert!(!is_setuid_root(&p));
+    }
+
+    #[test]
     fn token_levels() {
         assert_eq!(token_check(&Source::Aucun).level, Level::Warn);
         assert_eq!(token_check(&Source::Interface).level, Level::Ok);
+    }
+
+    #[test]
+    fn helper_polkit_and_tray_checks() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path().join("nixos-flakes-helper");
+        assert_eq!(helper_check(Ok(h.clone())).level, Level::Fail);
+        std::fs::write(&h, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(helper_check(Ok(h.clone())).level, Level::Ok);
+        let err = helper_check(Err("introuvable\npiste : x".into()));
+        assert_eq!(
+            (err.level, err.detail.as_str()),
+            (Level::Fail, "introuvable")
+        );
+        assert_eq!(
+            polkit_check(&d.path().join("absent.policy")).level,
+            Level::Warn
+        );
+        assert_eq!(polkit_check(&h).level, Level::Ok);
+        let none = tray_check(Ok(false));
+        assert_eq!(none.level, Level::Warn);
+        assert!(none.detail.contains("nixos-flakes open"));
+        assert_eq!(tray_check(Ok(true)).level, Level::Ok);
+    }
+
+    #[test]
+    fn unwritable_repo_fails_with_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("flake.nix"), "{}").unwrap();
+        assert!(is_writable(d.path()));
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        if is_writable(d.path()) {
+            return; // root : les droits ne s'appliquent pas
+        }
+        let here = sys(d.path(), SystemRepoSource::UserConfig, None);
+        let c = repo_checks(Some(&here), None, &ctx(my_uid()));
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let w = c
+            .iter()
+            .find(|x| x.name == "écriture dans le dépôt système")
+            .unwrap();
+        assert_eq!(w.level, Level::Fail);
+        assert!(w.hint.as_deref().unwrap().contains("m::rwX"));
     }
 }

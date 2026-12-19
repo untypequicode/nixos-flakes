@@ -17,7 +17,7 @@
 
       nixpkgsFor = forAllSystems (system: import nixpkgs { inherit system; });
 
-      # { packages, checks, tools, guiLibs } par système
+      # { packages, checks, tools } par système
       buildFor = forAllSystems (system: import ./nix { pkgs = nixpkgsFor.${system}; });
 
       extensionsFor = forAllSystems (
@@ -54,6 +54,10 @@
         in
         buildFor.${system}.checks
         // extensionsFor.${system}.checks
+        # Test d'intégration en machine virtuelle (KVM) : voir nix/vm-test.nix.
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          vm = import ./nix/vm-test.nix { inherit pkgs self; };
+        }
         // {
           # Formatage de tous les .nix (même formateur que `nix fmt`).
           nixfmt =
@@ -73,8 +77,8 @@
           nixos-module-eval =
             let
               inherit (nixpkgs) lib;
-              mkEval =
-                nixosFlakes:
+              mkEvalMod =
+                extra:
                 nixpkgs.lib.nixosSystem {
                   inherit system;
                   modules = [
@@ -90,15 +94,19 @@
                       users.users.alice.isNormalUser = true;
                       programs.firefox.enable = true;
                       programs.image-downloader-visible.enable = true;
-                      services.nixos-flakes = {
-                        enable = true;
-                        gui.enable = true;
-                        interval = "daily";
-                        user = "alice";
-                      }
-                      // nixosFlakes;
                     }
+                    extra
                   ];
+                };
+              mkEval =
+                nixosFlakes:
+                mkEvalMod {
+                  services.nixos-flakes = {
+                    enable = true;
+                    interval = "daily";
+                    user = "alice";
+                  }
+                  // nixosFlakes;
                 };
 
               # Défaut : /etc/nixos, dépôt à root avec ACL pour alice.
@@ -107,6 +115,7 @@
               home = mkEval {
                 flakePath = "/home/alice/ma config";
                 flakeAttr = "laptop";
+                dashboard.port = 7400;
                 systemRepo.owner = "alice";
               };
               # Dépôt hors /etc et hors du dossier personnel : ACL sur ce chemin.
@@ -114,33 +123,117 @@
                 flakePath = "/srv/nixos";
                 systemRepo.owner = "alice";
               };
+              # Sans tableau de bord : le démon sert seulement l'API.
+              nodash = mkEval { dashboard.package = null; };
+              # Ancienne option de la GUI : ignorée avec un avertissement, jamais bloquante.
+              oldgui = mkEval { gui.enable = true; };
+              # `interval` sans `user` : assertion en échec (la toplevel n'est pas évaluée).
+              nouser = mkEval { user = null; };
+              # Ancienne option renommée : toujours acceptée.
+              legacy = mkEvalMod {
+                services.nixos-flakes.enable = true;
+                services.nixos-flakes.user = "alice";
+                services.nixos-flakes.autoUpgrade.interval = "weekly";
+              };
 
-              etc = e: e.config.environment.etc."nixos-flakes/config.toml".text;
-              unit = e: e.config.systemd.services.nixos-flakes-upgrade.serviceConfig;
+              # Comparaisons de texte : sans contexte de store (interdit dans une regex).
+              noCtx = builtins.unsafeDiscardStringContext;
+              etc = e: noCtx e.config.environment.etc."nixos-flakes/config.toml".text;
+              helperOf = e: noCtx "${e.config.services.nixos-flakes.package}/libexec/nixos-flakes-helper";
+              timer = e: e.config.systemd.user.timers.nixos-flakes-upgrade;
+              userUnit = e: e.config.systemd.user.services.nixos-flakes-upgrade;
+              daemonUnit = e: e.config.systemd.user.services.nixos-flakes-daemon;
+              polkitRule = e: noCtx e.config.security.polkit.extraConfig;
               rules = e: e.config.systemd.tmpfiles.rules;
               has = lib.any (lib.hasInfix "A+ /srv/nixos");
+              failedAssertions = e: map (a: a.message) (lib.filter (a: !a.assertion) e.config.assertions);
               checked =
                 assert lib.assertMsg (lib.hasInfix ''system_repo = "/etc/nixos"'' (
                   etc defaults
                 )) "défaut /etc/nixos";
                 assert lib.assertMsg (!lib.hasInfix "system_attr" (etc defaults)) "pas d'attribut par défaut";
+                assert lib.assertMsg (lib.hasInfix ''helper = "${helperOf defaults}"'' (
+                  etc defaults
+                )) "config.toml donne l'assistant privilégié";
                 assert lib.assertMsg (lib.hasInfix ''system_repo = "/home/alice/ma config"'' (
                   etc home
                 )) "flakePath personnalisé";
                 assert lib.assertMsg (lib.hasInfix ''system_attr = "laptop"'' (etc home)) "flakeAttr écrit";
-                assert lib.assertMsg (lib.hasInfix "--attr laptop" (unit home)
-                .ExecStart) "flakeAttr passé au service";
-                assert lib.assertMsg (lib.hasInfix "'/home/alice/ma config'" (unit home)
-                .ExecStart) "chemin avec espace échappé";
+                # Tableau de bord : port écrit dans les défauts système, xdg-open dans le PATH du démon.
+                assert lib.assertMsg (lib.hasInfix "dashboard_port = 7319" (etc defaults)) "port par défaut";
+                assert lib.assertMsg (lib.hasInfix "dashboard_port = 7400" (etc home)) "dashboard.port écrit";
+                assert lib.assertMsg (lib.any (
+                  p: lib.hasPrefix "xdg-utils" (p.pname or p.name or "")
+                ) (daemonUnit defaults).path) "xdg-utils dans le PATH du démon";
+                # SPA servie par défaut (paquet du flake) ; `dashboard.package = null` la retire.
+                assert lib.assertMsg (
+                  noCtx (daemonUnit defaults).environment.NIXOS_FLAKES_DASHBOARD_DIR
+                  == noCtx "${self.packages.${system}.nixos-flakes-dashboard}"
+                ) "SPA du flake servie par défaut";
+                assert lib.assertMsg (
+                  !((daemonUnit nodash).environment ? NIXOS_FLAKES_DASHBOARD_DIR)
+                ) "dashboard.package = null : pas de SPA";
+                # Mise à niveau automatique : minuteur utilisateur, plus aucun service root.
+                assert lib.assertMsg (
+                  (timer defaults).timerConfig.OnCalendar == "daily"
+                ) "OnCalendar du minuteur utilisateur";
+                assert lib.assertMsg ((timer defaults).timerConfig.Persistent) "minuteur Persistent";
+                assert lib.assertMsg (lib.elem "timers.target" (timer defaults).wantedBy) "minuteur activé";
+                assert lib.assertMsg (lib.hasSuffix " upgrade --notify" (userUnit defaults)
+                .serviceConfig.ExecStart) "service utilisateur : upgrade --notify";
+                assert lib.assertMsg (
+                  (userUnit defaults).unitConfig.ConditionUser == "alice"
+                ) "service réservé à user";
+                assert lib.assertMsg (!(userUnit defaults).restartIfChanged) "pas de redémarrage en plein switch";
+                assert lib.assertMsg (
+                  !(defaults.config.systemd.services ? nixos-flakes-upgrade)
+                  && !(defaults.config.systemd.timers ? nixos-flakes-upgrade)
+                ) "plus de service root de mise à niveau";
+                # Règle polkit : `apply switch` de l'assistant, pour alice seulement.
+                assert lib.assertMsg defaults.config.security.polkit.enable "polkit activé";
+                # NixOS 26.11 : l'enveloppe setuid de pkexec n'est plus installée par défaut.
+                assert lib.assertMsg defaults.config.security.wrappers.pkexec.enable "enveloppe setuid de pkexec";
+                assert lib.assertMsg (lib.hasInfix ''"${helperOf defaults} apply switch"'' (
+                  polkitRule defaults
+                )) "règle : command_line exacte";
+                assert lib.assertMsg (lib.hasInfix ''action.lookup("program") == "${helperOf defaults}"'' (
+                  polkitRule defaults
+                )) "règle : programme exact";
+                assert lib.assertMsg (lib.hasInfix ''subject.user == "alice"'' (
+                  polkitRule defaults
+                )) "règle : utilisateur";
+                assert lib.assertMsg (lib.hasInfix "io.github.untypequicode.nixos-flakes.helper" (
+                  polkitRule defaults
+                )) "règle : action";
+                assert lib.assertMsg
+                  (lib.elem defaults.config.services.nixos-flakes.package defaults.config.environment.systemPackages)
+                  "paquet (et sa politique polkit) dans le profil système";
+                # ACL avec masque, hors dossier personnel seulement.
                 assert lib.assertMsg (
                   !lib.any (lib.hasInfix "A+ /home/alice") (rules home)
                 ) "pas d'ACL dans le dossier personnel";
                 assert lib.assertMsg (lib.any (lib.hasInfix "A+ /etc/nixos") (rules defaults)) "ACL sur /etc/nixos";
+                assert lib.assertMsg (lib.any (r: lib.hasInfix "A+ /etc/nixos" r && lib.hasInfix "m::rwX" r) (
+                  rules defaults
+                )) "ACL avec masque m::rwX";
                 assert lib.assertMsg (has (rules srv)) "ACL sur /srv/nixos";
+                # `interval` sans `user` refusé ; alias historique conservé.
+                assert lib.assertMsg (lib.any (lib.hasInfix "services.nixos-flakes.user") (
+                  failedAssertions nouser
+                )) "interval sans user refusé";
+                assert lib.assertMsg (failedAssertions defaults == [ ]) "aucune assertion en échec par défaut";
+                assert lib.assertMsg (
+                  (timer legacy).timerConfig.OnCalendar == "weekly"
+                ) "alias autoUpgrade.interval";
+                assert lib.assertMsg (
+                  lib.any (lib.hasInfix "gui.enable") oldgui.config.warnings && failedAssertions oldgui == [ ]
+                ) "gui.enable : avertissement non bloquant";
                 [
                   defaults
                   home
                   srv
+                  legacy
+                  oldgui
                 ];
             in
             pkgs.runCommand "nixos-flakes-module-eval" { } ''
@@ -157,7 +250,6 @@
         system:
         let
           pkgs = nixpkgsFor.${system};
-          guiLibs = buildFor.${system}.guiLibs;
         in
         {
           default = pkgs.mkShell {
@@ -172,10 +264,11 @@
               nix
               libnotify
               nixfmt
+              # Tableau de bord (dashboard/) : pnpm dev, pnpm generate, pnpm test.
+              nodejs_22
+              pnpm_10
             ];
-            buildInputs = guiLibs;
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
           };
         }
       );

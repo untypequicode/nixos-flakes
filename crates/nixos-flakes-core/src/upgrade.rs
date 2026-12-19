@@ -1,6 +1,8 @@
-//! Mise à niveau automatique : mise à jour, application, retour arrière.
+//! Mise à niveau automatique : mise à jour en utilisateur, puis application par l'assistant
+//! privilégié (qui revient lui-même à la génération précédente si l'activation échoue).
 
 use crate::error::{Error, Result};
+use crate::helper::{self, Done, HelperEvent, Mode, Verb};
 use crate::nix::{self, Privilege, UpdateReport};
 use std::path::Path;
 
@@ -23,13 +25,17 @@ pub(crate) trait Backend {
         inputs: &[String],
         out: &mut dyn FnMut(&str),
     ) -> Result<UpdateReport>;
-    fn apply(&mut self, repo: &Path, out: &mut dyn FnMut(&str)) -> Result<()>;
-    fn rollback(&mut self, out: &mut dyn FnMut(&str)) -> Result<()>;
+    /// `apply switch` par l'assistant privilégié.
+    fn apply(
+        &mut self,
+        out: &mut dyn FnMut(&str),
+        observe: &mut dyn FnMut(HelperEvent<'_>),
+    ) -> Result<Done>;
 }
 
-struct Real<'a>(Privilege, Option<&'a str>);
+struct Real(Privilege);
 
-impl Backend for Real<'_> {
+impl Backend for Real {
     fn update(
         &mut self,
         repo: &Path,
@@ -39,24 +45,36 @@ impl Backend for Real<'_> {
         // Le verrou du dépôt est déjà tenu par `upgrade_inputs`.
         nix::update_inputs_unlocked(repo, inputs, out)
     }
-    fn apply(&mut self, repo: &Path, out: &mut dyn FnMut(&str)) -> Result<()> {
-        nix::apply_unlocked(repo, self.1, self.0, out)
-    }
-    fn rollback(&mut self, out: &mut dyn FnMut(&str)) -> Result<()> {
-        nix::rollback(self.0, out)
+    fn apply(
+        &mut self,
+        out: &mut dyn FnMut(&str),
+        observe: &mut dyn FnMut(HelperEvent<'_>),
+    ) -> Result<Done> {
+        helper::run_observed(&Verb::Apply(Mode::Switch), self.0, None, out, observe)
     }
 }
 
-/// Met à jour `repo`, l'applique (configuration `attr`, sinon le nom d'hôte) si des inputs ont changé ; si l'application
-/// échoue, restaure le `flake.lock` d'origine puis revient à la génération
-/// précédente.
+/// Met à jour `repo` (le dépôt système que l'assistant applique) et, si des inputs ont changé,
+/// demande à l'assistant privilégié `apply switch`. En cas d'échec (y compris un retour arrière
+/// effectué par l'assistant), le `flake.lock` d'origine est restauré.
 pub fn upgrade(
     repo: &Path,
-    attr: Option<&str>,
     privilege: Privilege,
     out: &mut dyn FnMut(&str),
 ) -> Result<UpgradeOutcome> {
-    upgrade_inputs(repo, &[], attr, privilege, out)
+    upgrade_inputs(repo, &[], privilege, out)
+}
+
+/// Comme [`upgrade`], en transmettant les événements bruts de l'assistant à `observe`
+/// (progression de la construction).
+pub fn upgrade_observed(
+    repo: &Path,
+    privilege: Privilege,
+    out: &mut dyn FnMut(&str),
+    observe: &mut dyn FnMut(HelperEvent<'_>),
+) -> Result<UpgradeOutcome> {
+    let _lock = crate::repo_lock::acquire(repo)?;
+    upgrade_with(&mut Real(privilege), repo, &[], out, observe)
 }
 
 /// Comme `upgrade`, limité aux inputs `inputs` (vide = tous). En cas d'échec
@@ -64,19 +82,13 @@ pub fn upgrade(
 pub fn upgrade_inputs(
     repo: &Path,
     inputs: &[String],
-    attr: Option<&str>,
     privilege: Privilege,
     out: &mut dyn FnMut(&str),
 ) -> Result<UpgradeOutcome> {
-    if let Some(a) = attr {
-        crate::config::validate_attr(a)?;
-    }
     // Verrou pris une seule fois pour toute la séquence ; `Real` appelle les
     // variantes sans verrou de `nix` (sinon auto-blocage).
     let _lock = crate::repo_lock::acquire(repo)?;
-    // Les fichiers créés par root dans le dépôt reviennent à leur propriétaire d'origine.
-    let _owner = crate::fsutil::OwnerGuard::new(repo);
-    upgrade_with(&mut Real(privilege, attr), repo, inputs, out)
+    upgrade_with(&mut Real(privilege), repo, inputs, out, &mut |_| {})
 }
 
 fn restore_lock(path: &Path, backup: &Option<Vec<u8>>) -> Result<()> {
@@ -89,30 +101,27 @@ fn restore_lock(path: &Path, backup: &Option<Vec<u8>>) -> Result<()> {
     }
 }
 
-/// Vrai si l'échec prouve que `nixos-rebuild switch` n'a pas été lancé
-/// (programme introuvable, élévation de privilèges refusée ou fermée) : un
-/// retour arrière serait alors inutile, voire nuisible.
-fn switch_never_started(e: &Error) -> bool {
-    match e {
-        Error::Spawn { .. } => true,
-        Error::Command {
-            program, status, ..
-        } => program == "pkexec" && (status == "code 126" || status == "code 127"),
-        _ => false,
-    }
-}
-
 pub(crate) fn upgrade_with(
     backend: &mut dyn Backend,
     repo: &Path,
     inputs: &[String],
     out: &mut dyn FnMut(&str),
+    observe: &mut dyn FnMut(HelperEvent<'_>),
 ) -> Result<UpgradeOutcome> {
     let lock_path = repo.join("flake.lock");
     let backup = match std::fs::read(&lock_path) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(Error::io(&lock_path, e)),
+    };
+    let restore = |out: &mut dyn FnMut(&str)| -> Option<String> {
+        match restore_lock(&lock_path, &backup) {
+            Ok(()) => {
+                out("flake.lock d'origine restauré.");
+                None
+            }
+            Err(e) => Some(format!("Restauration de flake.lock impossible : {e}")),
+        }
     };
 
     out("Mise à jour des verrous…");
@@ -134,34 +143,29 @@ pub(crate) fn upgrade_with(
     }
 
     out("Application de la configuration…");
-    match backend.apply(repo, out) {
-        Ok(()) => Ok(UpgradeOutcome::Applied(report)),
-        Err(apply_err) => {
-            // Délai dépassé : un `switch` orphelin peut encore tourner. Toucher à flake.lock ou
-            // lancer un retour arrière en parallèle serait dangereux : on s'arrête là.
-            if let Error::Timeout { secs, .. } = &apply_err {
-                out(&format!("Échec de l'application : {apply_err}"));
-                out("Pas de retour arrière ni de restauration de flake.lock : un switch interrompu peut encore tourner.");
-                return Err(Error::ApplyTimedOut { secs: *secs });
+    let failure = match backend.apply(out, observe) {
+        Ok(Done::Ok) => return Ok(UpgradeOutcome::Applied(report)),
+        Ok(Done::RolledBack(reason)) => {
+            out(&format!("Échec de l'application : {reason}"));
+            let mut reason = reason;
+            if let Some(e) = restore(out) {
+                reason.push_str(&format!("\n{e}"));
             }
-            let mut reason = apply_err.to_string();
-            out(&format!("Échec de l'application : {apply_err}"));
-            if let Err(e) = restore_lock(&lock_path, &backup) {
-                reason.push_str(&format!("\nRestauration de flake.lock impossible : {e}"));
-            } else {
-                out("flake.lock d'origine restauré.");
-            }
-            if switch_never_started(&apply_err) {
-                out("L'application n'a pas démarré : pas de retour arrière nécessaire.");
-            } else {
-                out("Retour à la génération précédente…");
-                if let Err(e) = backend.rollback(out) {
-                    reason.push_str(&format!("\nRetour arrière impossible : {e}"));
-                }
-            }
-            Ok(UpgradeOutcome::RolledBack { report, reason })
+            return Ok(UpgradeOutcome::RolledBack { report, reason });
         }
-    }
+        Ok(Done::Failed(reason)) => Error::Helper(format!("application échouée : {reason}")),
+        Ok(Done::Cancelled) => Error::Helper("application annulée".into()),
+        Err(e) => e,
+    };
+    // Rien n'a été activé (construction échouée, annulée ou autorisation refusée).
+    out(&format!("Échec de l'application : {failure}"));
+    Err(match restore(out) {
+        None => failure,
+        Some(re) => Error::RestoreFailed {
+            original: failure.to_string(),
+            restore: re,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -173,30 +177,26 @@ mod tests {
     struct Fake {
         new_lock: &'static str,
         changes: usize,
-        apply_ok: bool,
-        rollback_ok: bool,
         update_ok: bool,
-        apply_err: Option<Error>,
+        apply: Option<Result<Done>>,
         calls: Vec<&'static str>,
     }
 
-    fn fake(changes: usize, apply_ok: bool) -> Fake {
+    fn fake(changes: usize, apply: Result<Done>) -> Fake {
         Fake {
             new_lock: "NOUVEAU",
             changes,
-            apply_ok,
-            rollback_ok: true,
             update_ok: true,
-            apply_err: None,
+            apply: Some(apply),
             calls: vec![],
         }
     }
 
     fn cmd_err() -> Error {
         Error::Command {
-            program: "nixos-rebuild".into(),
+            program: "nix".into(),
             status: "code 1".into(),
-            tail: "build cassé".into(),
+            tail: "réseau cassé".into(),
         }
     }
 
@@ -225,24 +225,13 @@ mod tests {
                     .collect(),
             })
         }
-        fn apply(&mut self, _: &Path, _: &mut dyn FnMut(&str)) -> Result<()> {
+        fn apply(
+            &mut self,
+            _: &mut dyn FnMut(&str),
+            _: &mut dyn FnMut(HelperEvent<'_>),
+        ) -> Result<Done> {
             self.calls.push("apply");
-            if let Some(e) = self.apply_err.take() {
-                return Err(e);
-            }
-            if self.apply_ok {
-                Ok(())
-            } else {
-                Err(cmd_err())
-            }
-        }
-        fn rollback(&mut self, _: &mut dyn FnMut(&str)) -> Result<()> {
-            self.calls.push("rollback");
-            if self.rollback_ok {
-                Ok(())
-            } else {
-                Err(cmd_err())
-            }
+            self.apply.take().unwrap()
         }
     }
 
@@ -252,11 +241,15 @@ mod tests {
         d
     }
 
+    fn lock(d: &tempfile::TempDir) -> String {
+        fs::read_to_string(d.path().join("flake.lock")).unwrap()
+    }
+
     #[test]
     fn up_to_date_does_not_apply() {
         let d = repo_with_lock("ORIGINE");
-        let mut f = fake(0, true);
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
+        let mut f = fake(0, Ok(Done::Ok));
+        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
         assert_eq!(r, UpgradeOutcome::AlreadyUpToDate);
         assert_eq!(f.calls, ["update"]);
     }
@@ -264,86 +257,70 @@ mod tests {
     #[test]
     fn success_keeps_new_lock() {
         let d = repo_with_lock("ORIGINE");
-        let mut f = fake(2, true);
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
+        let mut f = fake(2, Ok(Done::Ok));
+        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
         assert!(matches!(r, UpgradeOutcome::Applied(ref rep) if rep.changes.len() == 2));
         assert_eq!(f.calls, ["update", "apply"]);
-        assert_eq!(
-            fs::read_to_string(d.path().join("flake.lock")).unwrap(),
-            "NOUVEAU"
-        );
+        assert_eq!(lock(&d), "NOUVEAU");
     }
 
     #[test]
-    fn apply_failure_restores_lock_then_rolls_back() {
+    fn helper_rollback_restores_lock() {
         let d = repo_with_lock("ORIGINE");
-        let mut f = fake(1, false);
+        let mut f = fake(1, Ok(Done::RolledBack("activation échouée".into())));
         let mut lines = Vec::new();
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |l| lines.push(l.to_string())).unwrap();
+        let r = upgrade_with(
+            &mut f,
+            d.path(),
+            &[],
+            &mut |l| lines.push(l.to_string()),
+            &mut |_| {},
+        )
+        .unwrap();
         match r {
             UpgradeOutcome::RolledBack { report, reason } => {
                 assert_eq!(report.changes.len(), 1);
-                assert!(reason.contains("build cassé"));
+                assert!(reason.contains("activation échouée"));
             }
             o => panic!("inattendu : {o:?}"),
         }
-        assert_eq!(f.calls, ["update", "apply", "rollback"]);
-        assert_eq!(
-            fs::read_to_string(d.path().join("flake.lock")).unwrap(),
-            "ORIGINE"
-        );
+        assert_eq!(f.calls, ["update", "apply"]);
+        assert_eq!(lock(&d), "ORIGINE");
         assert!(lines.iter().any(|l| l.contains("restauré")));
     }
 
     #[test]
-    fn apply_timeout_neither_rolls_back_nor_restores_lock() {
-        let d = repo_with_lock("ORIGINE");
-        let mut f = fake(1, false);
-        f.apply_err = Some(Error::Timeout {
-            command: "nixos-rebuild switch".into(),
-            secs: 21600,
-        });
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {});
-        assert!(matches!(r, Err(Error::ApplyTimedOut { secs: 21600 })));
-        assert_eq!(f.calls, ["update", "apply"]);
-        assert_eq!(
-            fs::read_to_string(d.path().join("flake.lock")).unwrap(),
-            "NOUVEAU"
-        );
-    }
-
-    #[test]
-    fn rollback_failure_is_reported_in_reason() {
-        let d = repo_with_lock("ORIGINE");
-        let mut f = fake(1, false);
-        f.rollback_ok = false;
-        let r = upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
-        match r {
-            UpgradeOutcome::RolledBack { reason, .. } => {
-                assert!(reason.contains("Retour arrière impossible"))
-            }
-            o => panic!("inattendu : {o:?}"),
+    fn helper_failure_cancel_or_error_restore_lock_and_error() {
+        for apply in [
+            Ok(Done::Failed("nix build (code 1)".into())),
+            Ok(Done::Cancelled),
+            Err(Error::Helper("autorisation refusée".into())),
+        ] {
+            let d = repo_with_lock("ORIGINE");
+            let mut f = fake(1, apply);
+            assert!(matches!(
+                upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}),
+                Err(Error::Helper(_))
+            ));
+            assert_eq!(lock(&d), "ORIGINE");
         }
     }
 
     #[test]
-    fn missing_lock_is_removed_on_rollback() {
+    fn missing_lock_is_removed_on_failure() {
         let d = tempfile::tempdir().unwrap();
-        let mut f = fake(1, false);
-        upgrade_with(&mut f, d.path(), &[], &mut |_| {}).unwrap();
+        let mut f = fake(1, Ok(Done::RolledBack("x".into())));
+        upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).unwrap();
         assert!(!d.path().join("flake.lock").exists());
     }
 
     #[test]
     fn update_failure_restores_lock_and_errors() {
         let d = repo_with_lock("ORIGINE");
-        let mut f = fake(1, true);
+        let mut f = fake(1, Ok(Done::Ok));
         f.update_ok = false;
-        assert!(upgrade_with(&mut f, d.path(), &[], &mut |_| {}).is_err());
+        assert!(upgrade_with(&mut f, d.path(), &[], &mut |_| {}, &mut |_| {}).is_err());
         assert_eq!(f.calls, ["update"]);
-        assert_eq!(
-            fs::read_to_string(d.path().join("flake.lock")).unwrap(),
-            "ORIGINE"
-        );
+        assert_eq!(lock(&d), "ORIGINE");
     }
 }

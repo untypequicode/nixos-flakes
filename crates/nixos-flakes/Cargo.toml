@@ -8,18 +8,31 @@ license.workspace = true
 [lints]
 workspace = true
 
+# Le premier binaire est le programme principal (`mainProgram` côté Nix).
 [[bin]]
 name = "nixos-flakes"
 path = "src/main.rs"
+
+# Assistant privilégié : lancé en root par pkexec, installé dans libexec (voir nix/default.nix).
+[[bin]]
+name = "nixos-flakes-helper"
+path = "src/helper/main.rs"
 
 [dependencies]
 nixos-flakes-core = { path = "../nixos-flakes-core" }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-nixos-flakes-config = { path = "../nixos-flakes-config" }
 tempfile = "3"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "net", "fs"] }
+# Serveur HTTP du tableau de bord (localhost seulement) : axum minimal, sans tower-http.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+shell-words = "1"
+
+[dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }

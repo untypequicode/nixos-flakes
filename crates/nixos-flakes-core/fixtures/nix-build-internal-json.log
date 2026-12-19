@@ -1,0 +1,90 @@
+@nix {"action":"msg","level":4,"msg":"evaluating file '«nix-internal»/derivation-internal.nix'"}
+@nix {"action":"msg","level":4,"msg":"evaluating file '/home/alice/fx.nix'"}
+@nix {"action":"start","id":2047943485947904,"level":6,"parent":0,"text":"querying info about missing paths","type":0}
+@nix {"action":"start","fields":["/nix/store/bxracyhzdwa806iq16p6wxlywqczf80v-nf-fixture-top-1797625698","https://cache.nixos.org"],"id":2047943485947905,"level":4,"parent":0,"text":"querying info about '/nix/store/bxracyhzdwa806iq16p6wxlywqczf80v-nf-fixture-top-1797625698' on 'https://cache.nixos.org'","type":109}
+@nix {"action":"start","fields":["https://cache.nixos.org/bxracyhzdwa806iq16p6wxlywqczf80v.narinfo"],"id":2047943485947906,"level":4,"parent":2047943485947905,"text":"downloading 'https://cache.nixos.org/bxracyhzdwa806iq16p6wxlywqczf80v.narinfo'","type":101}
+@nix {"action":"stop","id":2047943485947905}
+@nix {"action":"stop","id":2047943485947906}
+@nix {"action":"start","fields":["/nix/store/bxracyhzdwa806iq16p6wxlywqczf80v-nf-fixture-top-1797625698","https://looty.cachix.org"],"id":2047943485947907,"level":4,"parent":0,"text":"querying info about '/nix/store/bxracyhzdwa806iq16p6wxlywqczf80v-nf-fixture-top-1797625698' on 'https://looty.cachix.org'","type":109}
+@nix {"action":"start","fields":["https://looty.cachix.org/bxracyhzdwa806iq16p6wxlywqczf80v.narinfo"],"id":2047943485947908,"level":4,"parent":2047943485947907,"text":"downloading 'https://looty.cachix.org/bxracyhzdwa806iq16p6wxlywqczf80v.narinfo'","type":101}
+@nix {"action":"stop","id":2047943485947907}
+@nix {"action":"stop","id":2047943485947908}
+@nix {"action":"start","fields":["/nix/store/jva0fkk1px7as2x5gsjha4jr9wi6dzxd-nf-fixture-a-1797625698","https://cache.nixos.org"],"id":2047943485947909,"level":4,"parent":0,"text":"querying info about '/nix/store/jva0fkk1px7as2x5gsjha4jr9wi6dzxd-nf-fixture-a-1797625698' on 'https://cache.nixos.org'","type":109}
+@nix {"action":"start","fields":["/nix/store/ddcisy4c2c3i0d1qf2c7h8fimizj4kcc-nf-fixture-b-1797625698","https://cache.nixos.org"],"id":2047943485947910,"level":4,"parent":0,"text":"querying info about '/nix/store/ddcisy4c2c3i0d1qf2c7h8fimizj4kcc-nf-fixture-b-1797625698' on 'https://cache.nixos.org'","type":109}
+@nix {"action":"stop","id":2047943485947909}
+@nix {"action":"start","fields":["/nix/store/jva0fkk1px7as2x5gsjha4jr9wi6dzxd-nf-fixture-a-1797625698","https://looty.cachix.org"],"id":2047943485947911,"level":4,"parent":0,"text":"querying info about '/nix/store/jva0fkk1px7as2x5gsjha4jr9wi6dzxd-nf-fixture-a-1797625698' on 'https://looty.cachix.org'","type":109}
+@nix {"action":"stop","id":2047943485947910}
+@nix {"action":"start","fields":["/nix/store/ddcisy4c2c3i0d1qf2c7h8fimizj4kcc-nf-fixture-b-1797625698","https://looty.cachix.org"],"id":2047943485947912,"level":4,"parent":0,"text":"querying info about '/nix/store/ddcisy4c2c3i0d1qf2c7h8fimizj4kcc-nf-fixture-b-1797625698' on 'https://looty.cachix.org'","type":109}
+@nix {"action":"stop","id":2047943485947911}
+@nix {"action":"stop","id":2047943485947912}
+@nix {"action":"stop","id":2047943485947904}
+@nix {"action":"msg","level":3,"msg":"these 3 derivations will be built:"}
+@nix {"action":"msg","level":3,"msg":"  /nix/store/nn8jpiz1s7rgbg2zzsq7mrm6hhjmh3xv-nf-fixture-a-1797625698.drv"}
+@nix {"action":"msg","level":3,"msg":"  /nix/store/vcibf3787ac4m23hdizr3g2j0vvcgr29-nf-fixture-b-1797625698.drv"}
+@nix {"action":"msg","level":3,"msg":"  /nix/store/35yhgxl7ap7ml5r631c7p0ljvzb9b2rh-nf-fixture-top-1797625698.drv"}
+@nix {"action":"start","id":2047943485947913,"level":0,"parent":0,"text":"","type":102}
+@nix {"action":"start","id":2047943485947914,"level":0,"parent":0,"text":"","type":104}
+@nix {"action":"start","id":2047943485947915,"level":0,"parent":0,"text":"","type":103}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[0,1,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[0,1,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[0,1,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[0,2,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[0,3,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"start","fields":["/nix/store/nn8jpiz1s7rgbg2zzsq7mrm6hhjmh3xv-nf-fixture-a-1797625698.drv","",1,1],"id":2047943485947916,"level":3,"parent":0,"text":"building '/nix/store/nn8jpiz1s7rgbg2zzsq7mrm6hhjmh3xv-nf-fixture-a-1797625698.drv'","type":105}
+@nix {"action":"result","fields":[0,3,1,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"start","fields":["/nix/store/vcibf3787ac4m23hdizr3g2j0vvcgr29-nf-fixture-b-1797625698.drv","",1,1],"id":2047943485947917,"level":3,"parent":0,"text":"building '/nix/store/vcibf3787ac4m23hdizr3g2j0vvcgr29-nf-fixture-b-1797625698.drv'","type":105}
+@nix {"action":"result","fields":[0,3,2,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":["construction de nf-fixture-a-1797625698"],"id":2047943485947916,"type":101}
+@nix {"action":"result","fields":["phase"],"id":2047943485947916,"type":101}
+@nix {"action":"result","fields":[1,4,1,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"stop","id":2047943485947916}
+@nix {"action":"result","fields":["construction de nf-fixture-b-1797625698"],"id":2047943485947917,"type":101}
+@nix {"action":"result","fields":["phase"],"id":2047943485947917,"type":101}
+@nix {"action":"result","fields":[2,4,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"stop","id":2047943485947917}
+@nix {"action":"start","fields":["/nix/store/35yhgxl7ap7ml5r631c7p0ljvzb9b2rh-nf-fixture-top-1797625698.drv","",1,1],"id":2047943485947918,"level":3,"parent":0,"text":"building '/nix/store/35yhgxl7ap7ml5r631c7p0ljvzb9b2rh-nf-fixture-top-1797625698.drv'","type":105}
+@nix {"action":"result","fields":[2,3,1,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":["construction de nf-fixture-top-1797625698"],"id":2047943485947918,"type":101}
+@nix {"action":"result","fields":["phase"],"id":2047943485947918,"type":101}
+@nix {"action":"result","fields":[3,4,0,0],"id":2047943485947914,"type":105}
+@nix {"action":"result","fields":[0,0,0,0],"id":2047943485947915,"type":105}
+@nix {"action":"result","fields":[101,0],"id":2047943485947913,"type":106}
+@nix {"action":"result","fields":[100,0],"id":2047943485947913,"type":106}
+@nix {"action":"stop","id":2047943485947918}
+@nix {"action":"stop","id":2047943485947915}
+@nix {"action":"stop","id":2047943485947914}
+@nix {"action":"stop","id":2047943485947913}

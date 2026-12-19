@@ -17,6 +17,18 @@ pub struct RepoStatus {
     pub error: Option<String>,
 }
 
+/// Identifiant stable et sûr pour une URL d'un dépôt : FNV-1a 64 bits du chemin canonique
+/// (chemin tel quel s'il n'existe pas), en 16 caractères hexadécimaux.
+pub fn repo_id(path: &Path) -> String {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canon.as_os_str().as_encoded_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Rassemble l'état git et, si `with_check`, les mises à jour en attente.
 pub fn status(path: &Path, role: Role, with_check: bool) -> RepoStatus {
     status_with(path, role, with_check, nix::check)
@@ -54,6 +66,21 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::nix::UpdateReport;
+
+    #[test]
+    fn repo_ids_are_stable_and_follow_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("lien");
+        std::os::unix::fs::symlink(d.path(), &link).unwrap();
+        let id = repo_id(d.path());
+        assert_eq!(id.len(), 16);
+        assert_eq!(id, repo_id(&link));
+        assert_ne!(id, repo_id(Path::new("/autre")));
+        assert_eq!(
+            repo_id(Path::new("/x/absent")),
+            repo_id(Path::new("/x/absent"))
+        );
+    }
 
     #[test]
     fn without_check_is_unverified() {

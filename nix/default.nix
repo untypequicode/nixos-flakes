@@ -21,73 +21,67 @@ let
   cargoToml = builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"));
   version = cargoToml.workspace.package.version;
 
-  # Bibliothèques chargées dynamiquement (dlopen) par winit/wgpu/iced.
-  guiLibs = with pkgs; [
-    wayland
-    libxkbcommon
-    libGL
-    vulkan-loader
-    libx11
-    libxcursor
-    libxi
-    libxrandr
-    libxcb
-    fontconfig
-    freetype
-  ];
-
   # Binaires externes appelés par `nixos-flakes-core` via PATH.
   # (suffixe : ne masque pas les wrappers setuid / le système.)
   runtimePath = lib.makeBinPath [
     pkgs.git
     pkgs.nix
     pkgs.libnotify
+    # `nixos-flakes open` et le démon ouvrent le navigateur avec xdg-open.
+    pkgs.xdg-utils
   ];
   systemPath = "/run/wrappers/bin:/run/current-system/sw/bin";
+
+  # Tableau de bord (SPA statique), servi par le démon ; voir nix/dashboard.nix.
+  dashboard = import ./dashboard.nix { inherit pkgs root version; };
 
   # Réglages propres à certains outils, indexés par nom de crate.
   extras = {
     nixos-flakes = {
-      nativeBuildInputs = [ pkgs.installShellFiles ];
-      # Complétions générées par le binaire lui-même (impossible en compilation croisée).
-      postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-        installShellCompletion --cmd nixos-flakes \
-          --bash <($out/bin/nixos-flakes completions bash) \
-          --zsh <($out/bin/nixos-flakes completions zsh) \
-          --fish <($out/bin/nixos-flakes completions fish)
-      '';
-    };
-    nixos-flakes-gui = {
-      buildInputs = guiLibs;
       nativeBuildInputs = [
-        pkgs.patchelf
+        pkgs.installShellFiles
         pkgs.copyDesktopItems
       ];
+      # Entrée de bureau : ouvre le tableau de bord (démarre le démon si besoin), sans dépendre
+      # de la zone de notification (GNOME n'en a pas sans AppIndicator).
       desktopItems = [
         (pkgs.makeDesktopItem {
-          name = "nixos-flakes-gui";
+          name = "nixos-flakes";
           desktopName = "Gestion des flakes";
           genericName = "Gestionnaire de flakes NixOS";
           comment = "Mettre à jour et appliquer les flakes de la machine";
-          exec = "nixos-flakes-gui";
+          exec = "nixos-flakes open";
           terminal = false;
           categories = [
             "System"
             "Settings"
           ];
-          icon = "nixos-flakes-gui";
-          startupWMClass = "nixos-flakes-gui";
+          icon = "nixos-flakes";
         })
       ];
+      # L'assistant privilégié va dans libexec, hors de bin et sans enveloppe : pkexec le lance
+      # avec un environnement propre et la politique polkit désigne son chemin exact.
       postInstall = ''
-        install -Dm644 crates/nixos-flakes-gui/assets/icons/nixos-flakes-gui.svg \
-          $out/share/icons/hicolor/scalable/apps/nixos-flakes-gui.svg
+        install -Dm644 crates/nixos-flakes/assets/nixos-flakes.svg \
+          $out/share/icons/hicolor/scalable/apps/nixos-flakes.svg
+        mkdir -p $out/libexec
+        mv $out/bin/nixos-flakes-helper $out/libexec/nixos-flakes-helper
+        install -d $out/share/polkit-1/actions
+        substitute ${./nixos-flakes.policy.in} \
+          $out/share/polkit-1/actions/io.github.untypequicode.nixos-flakes.policy \
+          --subst-var-by helper $out/libexec/nixos-flakes-helper
+      ''
+      # Complétions générées par le binaire lui-même (impossible en compilation croisée).
+      + lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+        installShellCompletion --cmd nixos-flakes \
+          --bash <($out/bin/nixos-flakes completions bash) \
+          --zsh <($out/bin/nixos-flakes completions zsh) \
+          --fish <($out/bin/nixos-flakes completions fish)
       '';
-      postFixup = ''
-        for bin in $out/bin/*; do
-          patchelf --add-rpath ${lib.makeLibraryPath guiLibs} "$bin"
-        done
-      '';
+      # Repli quand /etc/nixos-flakes/config.toml ne donne pas `helper` : l'assistant du même paquet.
+      # Idem pour le tableau de bord : `nix run .#nixos-flakes -- daemon` sert la SPA du même
+      # flake (le module NixOS pose sa propre valeur, `dashboard.package`).
+      wrapArgs = "--set-default NIXOS_FLAKES_HELPER $out/libexec/nixos-flakes-helper --set-default NIXOS_FLAKES_DASHBOARD_DIR ${dashboard}";
     };
   };
 
@@ -109,7 +103,6 @@ let
           crate.name
         ];
         nativeBuildInputs = [ pkgs.makeWrapper ] ++ (extra.nativeBuildInputs or [ ]);
-        buildInputs = extra.buildInputs or [ ];
         nativeCheckInputs = [ pkgs.git ];
         preCheck = ''
           export HOME=$TMPDIR
@@ -121,7 +114,7 @@ let
         postFixup = (extra.postFixup or "") + ''
           for bin in $out/bin/*; do
             wrapProgram "$bin" \
-              --suffix PATH : ${runtimePath}:${systemPath}
+              --suffix PATH : ${runtimePath}:${systemPath} ${extra.wrapArgs or ""}
           done
         '';
         meta = {
@@ -156,7 +149,6 @@ let
       pname = "nixos-flakes-${name}";
       inherit version src cargoLock;
       nativeBuildInputs = extraInputs;
-      buildInputs = guiLibs;
       doCheck = false;
       dontCargoCheck = true;
       buildPhase = ''
@@ -171,10 +163,11 @@ let
 
   checks = {
     build = default;
+    # Construction de la SPA, avec ses tests unitaires (vitest) et la vérification des types.
+    inherit dashboard;
     tests = pkgs.rustPlatform.buildRustPackage {
       pname = "nixos-flakes-tests";
       inherit version src cargoLock;
-      buildInputs = guiLibs;
       nativeCheckInputs = [ pkgs.git ];
       cargoBuildFlags = [ "--workspace" ];
       cargoTestFlags = [ "--workspace" ];
@@ -208,9 +201,9 @@ in
 {
   packages = tools // {
     inherit default;
+    nixos-flakes-dashboard = dashboard;
   };
   inherit checks;
   # Pour l'overlay : seulement les outils, sans `default`.
   inherit tools;
-  inherit guiLibs;
 }

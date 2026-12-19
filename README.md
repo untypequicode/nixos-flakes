@@ -5,7 +5,6 @@ Recueil d'outils Nix/NixOS écrits en Rust. Le premier outil gère les **flakes 
 | Outil | Binaire | Rôle |
 | --- | --- | --- |
 | CLI | `nixos-flakes` | Vérifier, mettre à jour, appliquer, mise à niveau automatique, démon, diagnostic, sortie Waybar |
-| GUI | `nixos-flakes-gui` | Interface moderne (iced), reliée au démon s'il tourne |
 | Extension Firefox/Zen | `firefox-image-downloader-visible` | Liste et télécharge les images/vidéos visibles à l'écran (voir [la section dédiée](#extension-firefoxzen--image-downloader-visible)) |
 
 D'autres outils viendront dans `crates/` : tout crate binaire est automatiquement exposé par le flake (voir [Ajouter un outil](#ajouter-un-outil)).
@@ -25,7 +24,6 @@ La configuration est dans `~/.config/nixos-flakes/config.toml` (racines de scan,
 
 ```bash
 nix run github:untypequicode/nixos-flakes -- list --all        # l'app par défaut est la CLI
-nix run github:untypequicode/nixos-flakes#nixos-flakes-gui
 ```
 
 ## CLI
@@ -33,26 +31,32 @@ nix run github:untypequicode/nixos-flakes#nixos-flakes-gui
 ```text
 nixos-flakes list [--all] [--check] [--json]   dépôts suivis (--all : + détectés)
 nixos-flakes scan [--json]                     dépôts détectés sous les racines de scan
-nixos-flakes check [PATH] [--waybar] [--exit-code]   mises à jour disponibles (sans rien modifier)
-nixos-flakes update [PATH] [--commit] [--input NOM] [--dry-run]   nix flake update (+ commit de flake.lock seul)
-nixos-flakes apply [PATH] [--attr NOM] [-y]    nixos-rebuild switch via pkexec
-nixos-flakes upgrade [PATH] [--attr NOM] [--notify] [--sudo] [-y]   mise à jour + application, retour arrière si échec
+nixos-flakes check [PATH] [--waybar] [--exit-code] [--local]   mises à jour disponibles (sans rien modifier)
+nixos-flakes update [PATH] [--commit] [--input NOM] [--dry-run] [--local]   nix flake update (+ commit de flake.lock seul)
+nixos-flakes apply [--mode switch|boot|test] [-y] [--sudo]   application du dépôt système (assistant privilégié)
+nixos-flakes rollback [-y] [--sudo]            retour à la génération précédant l'active
+nixos-flakes generations [--json]              générations du système (date, NixOS, noyau, active, démarrage)
+nixos-flakes switch-to N [-y] [--sudo]         active la génération N
+nixos-flakes clean (--keep N | --older-than J) [-y] [--sudo]   nettoyage des générations et du store
+nixos-flakes upgrade [--notify] [--sudo] [-y]  mise à jour + application ; flake.lock restauré si échec
 nixos-flakes sync [PATH] [--check]             git fetch, avance/retard, puis pull --ff-only (--check : sans pull)
 nixos-flakes status [PATH] [--json]            résumé : dépôts, git, mises à jour connues, démon, dernière mise à niveau
 nixos-flakes doctor                            diagnostic de l'installation (✓ / ⚠ / ✗ + piste de correction)
-nixos-flakes daemon [--gui-command CMD]        démon de session : icône d'état, vérifications, D-Bus (instance unique)
+nixos-flakes open [--job ID | --page CHEMIN]  ouvre le tableau de bord dans le navigateur (démarre le démon si besoin)
+nixos-flakes daemon                            démon de session : icône d'état, jobs, tableau de bord, vérifications (instance unique)
 nixos-flakes completions SHELL                 script de complétion (bash, zsh, fish, elvish, powershell)
 nixos-flakes track|untrack|ignore PATH         gérer les rôles
 nixos-flakes set-system PATH [--attr NOM]      définir le dépôt système
 ```
 
-`PATH` vaut par défaut le dépôt système. Options globales : `--config FICHIER` (autre fichier de configuration) et `-q`/`--quiet` (n'affiche que les résultats et les erreurs). La couleur est automatique (terminal ; `NO_COLOR` et `TERM=dumb` respectés). Les erreurs s'affichent en `erreur : …` suivi d'une `piste : …`.
+`PATH` vaut par défaut le dépôt système. `apply`, `rollback`, `switch-to`, `clean` et `upgrade` appliquent toujours le dépôt système de la machine (`services.nixos-flakes.flakePath`) : ils passent par l'assistant privilégié, lancé avec `pkexec` (ou `sudo` avec `--sudo`), qui ne reçoit qu'un verbe et retrouve lui-même le dépôt. `clean` ne supprime jamais la génération active ni celle du démarrage, et montre la liste avant de demander confirmation. Options globales : `--config FICHIER` (autre fichier de configuration) et `-q`/`--quiet` (n'affiche que les résultats et les erreurs). La couleur est automatique (terminal ; `NO_COLOR` et `TERM=dumb` respectés). Les erreurs s'affichent en `erreur : …` suivi d'une `piste : …`.
 
 - `--json` (`list`, `scan`, `status`) : sortie pour les scripts ; le schéma de `status --json` est stable.
 - `--dry-run` : montre ce qui changerait sans rien écrire (`update`, `pkg add|remove|move`).
-- `--yes`/`-y` : pas de confirmation (`apply`, `upgrade`, `pkg`) ; la question `[o/N]` n'est de toute façon posée que sur un terminal.
+- `--yes`/`-y` : pas de confirmation (`apply`, `rollback`, `switch-to`, `clean`, `upgrade`, `pkg`) ; la question `[o/N]` n'est de toute façon posée que sur un terminal.
 - `--exit-code` (`check`) : sort avec le code 10 s'il y a des mises à jour.
 - `--attr NOM` : applique `nixosConfigurations.NOM` (défaut : l'attribut enregistré, sinon le nom d'hôte).
+- `--local` (`check`, `update`, `apply`, `rollback`, `switch-to`, `clean`, `upgrade`) : exécute l'opération dans la CLI. Sans cette option, si le démon tourne, l'opération lui est confiée : elle apparaît dans le tableau de bord, la CLI affiche son journal au fil de l'eau et sort avec son code ; Ctrl-C détache la CLI sans interrompre l'opération. `--sudo` implique `--local`.
 
 Codes de sortie :
 
@@ -84,7 +88,6 @@ Les commandes qui modifient affichent le diff, valident le Nix puis demandent co
 
 Un dépôt flake peut déclarer plusieurs inputs ; tu peux n'en mettre à jour qu'une partie.
 
-- **GUI** : dans l'onglet **Mises à jour**, chaque input a une case à cocher et un bouton propre. Le bouton **Mettre à jour la sélection** ne touche que les inputs cochés.
 - **CLI** : `nixos-flakes update [PATH] --input NOM`, répétable pour plusieurs inputs (`--input nixpkgs --input home-manager`).
 
 ### Waybar
@@ -99,42 +102,21 @@ Un dépôt flake peut déclarer plusieurs inputs ; tu peux n'en mettre à jour q
 
 Classes CSS : `uptodate`, `outdated` (texte `❆ N`), `error`.
 
-## GUI
+## Tableau de bord
 
-- Liste des dépôts groupés Système / Suivis / Détectés / Ignorés avec un badge d'état.
-- Détail : diff par input, boutons Vérifier / Mettre à jour / Appliquer / Suivre / Ignorer.
-- Mise à jour d'un sous-ensemble d'inputs : voir [Mise à jour sélective](#mise-à-jour-sélective).
-- Console de logs en direct.
-- **Flux git** : avant la mise à jour, si le dépôt a des modifications non commitées, proposition de les commiter ; après, proposition de commiter `flake.lock` seul. Jamais de push automatique.
-- Réglages : racines de scan, profondeur, fréquence de vérification et **Dépôt système** (chemin et attribut `nixosConfigurations`).
-- **Page Paquets** (barre latérale) : recherche nixpkgs (async, badge « cache » hors ligne), puis choix du Fichier de config et de l'Emplacement avec aperçu du diff et confirmation avant écriture ; liste des Paquets déclarés du Dépôt système avec Supprimer / Déplacer (Emplacements générés : « modifiable en code seulement »). Rien n'est appliqué tant que tu n'as pas lancé l'Application. Écriture avec élévation (pkexec) si le dépôt appartient à root. Vue de démo : `--demo --demo-view paquets` (ou `paquets-ajout`) ; la fausse config reste en mémoire.
-- Design inspiré de Linear : thème sombre/clair selon le système, police Inter, transitions fluides (rien ne tourne au repos).
-- **Clavier** : voir [Raccourcis clavier](#raccourcis-clavier-gui). `?` ouvre l'aide qui les liste.
-- **Confirmations** : appliquer au système, pousser, retirer une racine de scan et les changements de rôle destructifs (ne plus suivre, définir le dépôt système, ignorer) demandent confirmation ; `Entrée` valide, `Échap` annule.
-- `--demo` : lance l'interface avec de fausses données (rien n'est lu ni écrit), pratique pour essayer.
-- **Démon** : si `nixos-flakes daemon` tourne, la barre latérale affiche son état (mis à jour en direct) et le bouton **Vérifier maintenant** lui demande une vérification. Sans démon, la GUI fonctionne seule ; le démon n'a pas besoin d'elle. La GUI ne crée jamais d'icône et fermer sa fenêtre la quitte (le démon continue). Les notifications de bureau « mises à jour disponibles » sont envoyées par le démon.
-- **Synchroniser** (config système) : `git fetch` à l'ouverture de la GUI et sur **Actualiser** seulement ; la barre latérale indique l'avance/retard, et **Synchroniser** lance `git pull --ff-only`. Refusé avec un message clair si l'arbre est sale ou si les historiques ont divergé. Équivalent CLI : `nixos-flakes sync [CHEMIN] [--check]`.
-- **Terminal** (barre latérale) : terminal intégré (`iced_term`) qui lance `$SHELL` dans le dépôt de config système, aux couleurs du thème de la GUI. Toutes les touches vont au shell tant que l'onglet est affiché.
+Le tableau de bord web remplace l'ancienne GUI (iced, supprimée). Il est servi par le démon sur `http://127.0.0.1:7319` (jamais sur le réseau) et s'ouvre dans ton navigateur :
 
-L'application du système passe par `pkexec` (fenêtre polkit) ; la mise à jour des verrous se fait toujours avec tes droits, donc `flake.lock` ne devient jamais propriété de root.
+- `nixos-flakes open` (démarre le démon si besoin), `nixos-flakes open --job ID` pour suivre une opération, `--page /generations` pour une page précise ;
+- l'entrée « Gestion des flakes » du menu des applications ;
+- un clic gauche sur l'icône d'état, ou le bouton « Ouvrir » des notifications de fin d'opération.
 
-### Raccourcis clavier (GUI)
+Chaque démarrage du démon crée un jeton aléatoire (`$XDG_RUNTIME_DIR/nixos-flakes/dashboard.json`, lisible par toi seul) ; le lien d'ouverture l'échange contre un cookie de session. Après un redémarrage du démon, rouvre le tableau de bord par l'un des moyens ci-dessus. Le navigateur utilisé est `xdg-open`, ou la commande `browser_command` des réglages (par exemple `firefox --new-window`). Le port se règle avec `services.nixos-flakes.dashboard.port` ou `dashboard_port` dans `~/.config/nixos-flakes/config.toml` (redémarrer le démon ensuite) ; s'il est déjà pris, le démon continue sans tableau de bord et `nixos-flakes doctor` le signale.
 
-| Touche | Action |
-| --- | --- |
-| `j` / `↓`, `k` / `↑` | Dépôt suivant / précédent |
-| `1` · `2` · `3` | Onglet Mises à jour · Git · Dépôt |
-| `r` | Vérifier |
-| `u` | Mettre à jour |
-| `a` | Appliquer au système (avec confirmation) |
-| `Ctrl+K` | Palette de commandes |
-| `,` | Réglages |
-| `/` | Rechercher (page Paquets) |
-| `?` | Aide des raccourcis |
-| `Échap` | Fermer, annuler ou revenir |
-| `Entrée` | Valider une confirmation |
+Les opérations longues (vérification, mise à jour, application, mise à niveau, retour arrière, nettoyage, édition des paquets…) sont des **jobs** du démon : une seule à la fois par dépôt, les opérations privilégiées l'une après l'autre ; elles continuent si le navigateur est fermé. Leurs journaux complets sont gardés dans `~/.local/state/nixos-flakes/jobs/` (50 derniers). L'API (REST + SSE) est décrite dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Les touches simples sont inactives dans un champ de texte ou un dialogue.
+Pages : **Vue d'ensemble** (état, inputs en attente, dépôt système, mise à niveau automatique avec sa prochaine exécution et « Suspendre » / « Reprendre », actions Vérifier, Mettre à jour, Synchroniser, Mettre à niveau, Appliquer en switch / boot / test), **Dépôts** (Système, Suivis, Détectés, Ignorés ; inputs à sélectionner pour une mise à jour partielle, état git, commit, envoi, synchronisation avec ses raisons de refus), **Jobs** (progression, journal vivant, annulation, résumé des échecs nix avec la correction à appliquer, par exemple `permittedInsecurePackages`), **Générations** (passer à une génération, revenir à la précédente, comparer deux générations, nettoyage avec aperçu), **Paquets** (recherche nixpkgs, ajout, retrait et déplacement avec aperçu du diff) et **Réglages** (racines de scan, intervalle, port, navigateur, thème, jeton GitHub). Clavier : `Ctrl+K` (palette de commandes), `?` (raccourcis), `G` puis une lettre pour changer de page. Le thème suit le système, avec un choix manuel dans les réglages.
+
+Le module NixOS installe la SPA par défaut (`services.nixos-flakes.dashboard.package`) ; avec `dashboard.package = null`, le démon affiche une page « Tableau de bord non installé » et la CLI fonctionne normalement. Le paquet `nixos-flakes` pointe aussi vers elle, si bien que `nix run .#nixos-flakes -- daemon` la sert. Développement de l'interface : [dashboard/README.md](dashboard/README.md).
 
 ### Jeton GitHub
 
@@ -172,6 +154,16 @@ spawn-at-startup "nixos-flakes" "daemon"
 
 Si l'icône n'apparaît pas au démarrage, vérifie que la barre tourne déjà et que son module `tray` est activé.
 
+Un clic gauche ouvre le tableau de bord. Le menu (sans « Quitter ») donne :
+
+- la ligne d'état (« 3 mises à jour disponibles · vérifié il y a 12 min », ou l'opération en cours et son avancement) et la liste des inputs en attente ;
+- Vérifier maintenant, Mettre à jour, Appliquer, Mettre à niveau (mise à jour puis application), Synchroniser ;
+- Générations : les 5 plus récentes (active, démarrage), activer l'une d'elles, revenir à la précédente ;
+- Ouvrir le tableau de bord, Ouvrir un terminal dans le dépôt système (`xdg-terminal-exec`, sinon `$TERMINAL`) ;
+- avec `interval` : la prochaine mise à niveau automatique, et « Suspendre jusqu'à la prochaine session » / « Reprendre ».
+
+Les actions grisées attendent la fin d'une opération en conflit (dépôt système occupé, ou opération privilégiée en cours).
+
 ## Installation sur NixOS
 
 `flake.nix` de ta machine :
@@ -201,17 +193,17 @@ Si l'icône n'apparaît pas au démarrage, vérifie que la barre tourne déjà e
 ```nix
 {
   services.nixos-flakes = {
-    enable = true;               # démon de session : icône d'état dans la zone de notification
-    user = "moi";                # utilisateur du démon ; flake.lock reste à ton nom après une mise à niveau
-    interval = "daily";          # optionnel : mise à niveau automatique ("weekly", "04:00"…) ; null = aucune
+    enable = true;               # démon de session : icône d'état, tableau de bord, opérations
+    # dashboard.port = 7319;     # port du tableau de bord (127.0.0.1 seulement)
+    user = "moi";                # utilisateur du démon et de la mise à niveau automatique (obligatoire avec interval)
+    interval = "daily";          # optionnel : mise à niveau automatique (minuteur utilisateur) ; null = aucune
     flakePath = "/etc/nixos";    # chemin absolu du dépôt système (défaut : /etc/nixos)
     # flakeAttr = "mon-pc";      # nixosConfigurations.<nom> ; défaut : nom d'hôte
-    gui.enable = true;           # installe la GUI, ouvrable depuis l'icône
   };
 }
 ```
 
-Si la mise à jour ou le commit depuis la GUI échoue avec `path '/etc/nixos' is not owned by current user` (le dépôt système appartient à root, et `nix` refuse qu'un autre utilisateur y écrive), ajoute dans `configuration.nix` :
+Si la mise à jour ou le commit depuis le tableau de bord échoue avec `path '/etc/nixos' is not owned by current user` (le dépôt système appartient à root, et `nix` refuse qu'un autre utilisateur y écrive), ajoute dans `configuration.nix` :
 
 ```nix
 {
@@ -219,13 +211,25 @@ Si la mise à jour ou le commit depuis la GUI échoue avec `path '/etc/nixos' is
 }
 ```
 
-Cela accorde à `moi` la lecture et l'écriture sur `/etc/nixos` via une ACL (héritée par les nouveaux fichiers) et ajoute ce chemin exact à `safe.directory` de git. Le dépôt reste la propriété de root, et l'application du système passe toujours par `pkexec`. Nécessite un système de fichiers avec ACL (ext4, btrfs, xfs…). `systemRepo.path` vaut par défaut `flakePath`.
+Cela accorde à `moi` la lecture et l'écriture sur `/etc/nixos` via une ACL (héritée par les nouveaux fichiers) et ajoute ce chemin exact à `safe.directory` de git. L'ACL fixe aussi le masque (`m::rwX`) : sans lui, un masque `r-x` hérité de `/etc` rendrait l'ACL inopérante et la création de fichiers (écriture de `flake.lock` par renommage) échouerait ; `nixos-flakes doctor` le signale. Le dépôt reste la propriété de root, et l'application du système passe toujours par l'assistant privilégié. Nécessite un système de fichiers avec ACL (ext4, btrfs, xfs…). `systemRepo.path` vaut par défaut `flakePath`.
 
 Sans cette option, la vérification d'un `/etc/nixos` appartenant à root fonctionne quand même, sans reconstruction : seuls `flake.nix` et `flake.lock` sont copiés pour être évalués. Écrire le `flake.lock` (mise à jour) exige en revanche `services.nixos-flakes.systemRepo.owner`.
 
 L'ancien nom `services.nixos-auto-upgrade-custom.{enable,interval}` et les anciennes options `services.nixos-flakes.autoUpgrade.*` fonctionnent encore (avertissement de renommage ; `enable = true` sans `interval` vaut `interval = "daily"`). `gui.tray` n'existe plus : l'icône est portée par le démon (`enable`).
 
-Le timer lance `nixos-flakes upgrade --notify` : mise à jour des verrous, application si quelque chose a changé, et en cas d'échec restauration du `flake.lock` puis retour à la génération précédente. Il ne commite rien : la GUI te proposera de commiter le verrou modifié.
+### Mise à niveau automatique et droits système
+
+La mise à niveau automatique est un **minuteur utilisateur** (`systemd --user`, `Persistent=true`, sans linger) : il lance `nixos-flakes upgrade --notify` dans la session de `user`. La mise à jour des verrous (`nix flake update`) tourne avec ton utilisateur ; seule l'application passe par l'**assistant privilégié** (`libexec/nixos-flakes-helper`, lancé par `pkexec`). Une règle polkit, posée seulement quand `interval` est défini, autorise sans mot de passe pour `user` uniquement la commande exacte `<assistant> apply switch` ; tout le reste (`rollback`, `switch-to`, `clean`, `apply --mode boot|test`) demande le mot de passe administrateur (`auth_admin_keep`). La règle fonctionne sans session ni terminal, depuis le service du minuteur ou le démon (vérifié par le test `checks.x86_64-linux.vm`). Le module active aussi l'enveloppe setuid de pkexec (`security.polkit.enablePkexecWrapper`), qui n'est plus installée par défaut depuis NixOS 26.11. Si l'activation échoue, l'assistant remet lui-même le profil sur la génération précédente et la réactive ; la CLI restaure alors le `flake.lock` d'origine. Le minuteur ne commite rien.
+
+Quand le démon tourne, `nixos-flakes upgrade` lui confie l'opération (job visible dans le tableau de bord, notification de fin envoyée par le démon) ; sinon elle s'exécute dans le service du minuteur. La mise à niveau ne s'exécute que lorsqu'une session est ouverte ; une exécution manquée est rattrapée à l'ouverture suivante. Son résultat est écrit dans `$XDG_STATE_HOME/nixos-flakes/upgrade.json` (défaut `~/.local/state/…`, ou `NIXOS_FLAKES_STATUS_FILE`), que le démon surveille.
+
+**Migration depuis le service root** (`systemd.services.nixos-flakes-upgrade` n'existe plus) :
+
+- `user` est désormais obligatoire avec `interval` (assertion explicite à la reconstruction) ;
+- les inputs privés en `git+ssh` fonctionnent : la mise à jour utilise ton agent SSH (root n'a plus besoin d'accès à GitHub) ;
+- le dépôt système doit être modifiable par son propriétaire : pour `/etc/nixos`, définis `systemRepo.owner` (ACL avec masque `m::rwX`) ; `nixos-flakes doctor` vérifie que tu peux y créer des fichiers ;
+- l'ancien fichier d'état `/var/lib/nixos-flakes/status.json` n'est plus lu ni écrit (tu peux le supprimer) ;
+- `upgrade` et `apply` ne prennent plus de chemin ni de `--attr` : ils appliquent `flakePath`/`flakeAttr` du module (`/etc/nixos-flakes/config.toml`).
 
 ## Emplacement de la configuration NixOS
 
@@ -253,40 +257,39 @@ services.nixos-flakes = {
 nixos-flakes set-system ~/nixos-config --attr mon-pc
 ```
 
-3. **GUI** : Réglages > Dépôt système.
 
-Pour un dépôt dans le dossier personnel, le module adapte les droits : si `systemRepo.owner` est dans son dossier personnel, **aucune ACL n'est posée** (il en est déjà propriétaire) ; le dépôt est ajouté à `safe.directory` de git (chemin exact) dès que `owner` ou `user` est défini ; et après chaque mise à niveau (lancée en root), `flake.lock` et `.git/*` sont rendus à leur propriétaire d'origine, sans suivre de lien symbolique ; en secours, l'unité du module refait un `chown -h` de `flake.lock` à `user` (un lien symbolique est ignoré). `flakePath`, `systemRepo.path` et `githubTokenFile` doivent être des chemins absolus. Si le flake est dans un sous-dossier d'un dépôt git, ajoute aussi la racine du dépôt à `programs.git.config.safe.directory`.
+Pour un dépôt dans le dossier personnel, le module adapte les droits : si `systemRepo.owner` est dans son dossier personnel, **aucune ACL n'est posée** (il en est déjà propriétaire) ; le dépôt est ajouté à `safe.directory` de git (chemin exact) dès que `owner` ou `user` est défini . La mise à niveau tournant en utilisateur, `flake.lock` et `.git` restent à leur propriétaire. `flakePath`, `systemRepo.path` et `githubTokenFile` doivent être des chemins absolus. Si le flake est dans un sous-dossier d'un dépôt git, ajoute aussi la racine du dépôt à `programs.git.config.safe.directory`.
 
 ## Robustesse
 
-- **Délais** : chaque commande externe a un délai (30 min pour `nix`, 60 s pour les lectures git ; 15 min par cycle pour le démon), réglable avec `NIXOS_FLAKES_TIMEOUT_SECS`. Ce réglage ne s'applique pas à `nixos-rebuild switch`, fixé à 6 h. Un dépassement sort avec le code 5. Si le délai est dépassé pendant l'application, il n'y a ni retour arrière ni restauration de `flake.lock` : un `switch` interrompu peut encore tourner.
+- **Délais** : chaque commande externe a un délai (30 min pour `nix`, 60 s pour les lectures git ; 15 min par cycle pour le démon), réglable avec `NIXOS_FLAKES_TIMEOUT_SECS`. Un dépassement sort avec le code 5. L'assistant privilégié n'a pas de délai : sa construction s'annule (ligne `cancel` sur son entrée), et l'activation tourne dans une unité `systemd-run` qui survit à la fin de la session.
 - **Verrou par dépôt** : `update`, `apply` et `upgrade` ne tournent jamais en même temps sur un même dépôt ; la seconde opération sort avec le code 4 (après ~250 ms de nouvelles tentatives). Le verrou (`flock`) est pris sur le dossier du dépôt lui-même : aucun fichier n'est créé.
 - **Écritures atomiques** : configuration, état du démon et `flake.lock` restauré sont écrits par fichier temporaire puis renommage ; une coupure ne laisse pas de fichier tronqué.
-- **Démon** : arrêt propre sur SIGTERM/SIGINT, icône relancée avec attente croissante (5 s à 5 min), configuration relue quand elle change.
-- **Diagnostic** : `nixos-flakes doctor` vérifie les outils, la configuration, le dépôt système (provenance, git, propriétaire, `nixosConfigurations`), le jeton et le démon.
+- **Démon** : arrêt propre sur SIGTERM/SIGINT (suppression de `dashboard.json`), icône relancée avec attente croissante (5 s à 5 min), configuration relue quand elle change, port occupé signalé sans arrêter le démon.
+- **Annulation** : depuis le tableau de bord, une vérification, une mise à jour, une synchronisation ou la construction d'une application s'annulent sans risque (processus `nix`/`git` arrêtés, `flake.lock` restauré) ; une activation, un retour arrière ou un nettoyage vont toujours au bout.
+- **Diagnostic** : `nixos-flakes doctor` vérifie les outils (dont pkexec setuid root), l'assistant privilégié et sa politique polkit, la configuration, le dépôt système (provenance, git, propriétaire — un dépôt d'un autre utilisateur où tu peux écrire, par exemple grâce à l'ACL de `systemRepo.owner`, est accepté —, écriture, `nixosConfigurations`), le jeton, le démon et la zone de notification.
 
 ## Développement
 
 ```bash
-nix develop                         # cargo, clippy, rustfmt, libs de la GUI
+nix develop                         # cargo, clippy, rustfmt, nodejs, pnpm
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p nixos-flakes -- list --all
-cargo run -p nixos-flakes-gui
 nix flake check                     # build + tests + clippy + rustfmt + nixfmt + nixos-module-eval
 ```
 
 Organisation :
 
 ```text
-crates/nixos-flakes-core/   logique partagée (config, scan, lock, git, nix, upgrade…)
-crates/nixos-flakes/        CLI
-crates/nixos-flakes-gui/    GUI iced (liée au démon)
+crates/nixos-flakes-core/   logique partagée (config, scan, lock, git, nix, nixconf, upgrade…)
+crates/nixos-flakes/        CLI, démon, assistant privilégié
+dashboard/                  tableau de bord (Nuxt, SPA statique)
 modules/nixos-flakes.nix    module NixOS
 nix/                        packaging (auto-découverte des crates)
 ```
 
-Sorties du flake : `packages` (un paquet par crate, plus l'extension), `apps` (`nix run .` lance `nixos-flakes`), `overlays.default` (les outils et les paquets de l'extension), `nixosModules.default` (= `nixos-flakes`) et `nixosModules.image-downloader-visible`, `lib.mkImageDownloaderExtensionSettings`, `formatter` (nixfmt). `checks` : build, tests, clippy, rustfmt, `nixfmt`, `nixos-module-eval` (évalue le module avec plusieurs variantes d'options et leurs assertions) et, si le `.xpi` signé est présent, `image-downloader-signed-version`.
+Sorties du flake : `packages` (un paquet par crate, `nixos-flakes-dashboard`, plus l'extension), `apps` (`nix run .` lance `nixos-flakes`), `overlays.default` (les outils et les paquets de l'extension), `nixosModules.default` (= `nixos-flakes`) et `nixosModules.image-downloader-visible`, `lib.mkImageDownloaderExtensionSettings`, `formatter` (nixfmt). `checks` : build, tests, clippy, rustfmt, `dashboard` (SPA, avec vitest et vue-tsc), `nixfmt`, `nixos-module-eval` (évalue le module avec plusieurs variantes d'options et leurs assertions), `vm` (x86_64-linux, KVM : test d'intégration en machine virtuelle du module, de polkit, de l'assistant privilégié, du démon et de son API ; voir « Tests » dans `docs/ARCHITECTURE.md`) et, si le `.xpi` signé est présent, `image-downloader-signed-version`.
 
 ### Ajouter un outil
 
