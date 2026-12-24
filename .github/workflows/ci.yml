@@ -37,7 +37,7 @@ jobs:
       checks: ${{ steps.list.outputs.checks }}
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - id: list
         run: |
           checks=$(nix eval --json ".#checks.${SYSTEM}" --apply builtins.attrNames)
@@ -51,7 +51,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - run: nix flake check --all-systems --no-build
 
   # Un job par check (build, tests, clippy, rustfmt, extensions…) : ils
@@ -67,7 +67,7 @@ jobs:
         check: ${{ fromJSON(needs.plan.outputs.checks) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - name: Cache du store Nix
         uses: nix-community/cache-nix-action@v7
         with:
