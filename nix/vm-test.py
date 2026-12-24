@@ -79,6 +79,7 @@ with subtest("module : polkit, politique et défauts système"):
     assert 'system_repo = "/etc/nixos"' in conf, conf
     assert f'helper = "{HELPER}"' in conf, conf
     assert "dashboard_port = 7319" in conf, conf
+    assert 'apply_mode = "switch"' in conf, conf
     rules = machine.succeed("cat /etc/polkit-1/rules.d/*.rules")
     assert f'"{HELPER} apply switch"' in rules, rules
 

@@ -374,6 +374,7 @@ struct SystemFile {
     system_repo: Option<String>,
     system_attr: Option<String>,
     helper: Option<String>,
+    apply_mode: Option<String>,
 }
 
 /// Attribut `^[A-Za-z0-9_][A-Za-z0-9._-]*$`, au plus 253 caractères.
@@ -469,6 +470,28 @@ pub fn system_target() -> std::result::Result<Target, String> {
         Path::new(HOSTNAME_FILE),
         false,
     )
+}
+
+/// Mode d'application de la mise à niveau automatique : clé `apply_mode` du fichier de défauts
+/// système (`switch` par défaut). Seuls `switch` et `boot` sont acceptés : `test` n'est jamais
+/// autorisé sans mot de passe.
+pub fn resolve_apply_mode(system_file: &Path) -> std::result::Result<Mode, String> {
+    let file = read_system_file(system_file, false)?.unwrap_or_default();
+    match file.apply_mode.as_deref().filter(|m| !m.is_empty()) {
+        None => Ok(Mode::Switch),
+        Some(m) => match Mode::parse(m) {
+            Some(mode @ (Mode::Switch | Mode::Boot)) => Ok(mode),
+            _ => Err(format!(
+                "apply_mode invalide dans {} : « {m} » (attendu : switch ou boot)",
+                system_file.display()
+            )),
+        },
+    }
+}
+
+/// Mode d'application de la mise à niveau automatique sur cette machine.
+pub fn system_apply_mode() -> std::result::Result<Mode, String> {
+    resolve_apply_mode(Path::new(SYSTEM_CONFIG))
 }
 
 // ---------------------------------------------------------------------------
@@ -870,6 +893,26 @@ mod tests {
         assert!(t
             .installable()
             .ends_with("#nixosConfigurations.\"portable\".config.system.build.toplevel"));
+    }
+
+    #[test]
+    fn apply_mode_from_system_file() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config.toml");
+        assert_eq!(
+            resolve_apply_mode(&d.path().join("absent")),
+            Ok(Mode::Switch)
+        );
+        fs::write(&cfg, "system_repo = \"/x\"\n").unwrap();
+        assert_eq!(resolve_apply_mode(&cfg), Ok(Mode::Switch));
+        fs::write(&cfg, "apply_mode = \"switch\"\n").unwrap();
+        assert_eq!(resolve_apply_mode(&cfg), Ok(Mode::Switch));
+        fs::write(&cfg, "apply_mode = \"boot\"\n").unwrap();
+        assert_eq!(resolve_apply_mode(&cfg), Ok(Mode::Boot));
+        for bad in ["test", "foo", "switch now"] {
+            fs::write(&cfg, format!("apply_mode = {bad:?}\n")).unwrap();
+            assert!(resolve_apply_mode(&cfg).is_err(), "{bad}");
+        }
     }
 
     #[test]
