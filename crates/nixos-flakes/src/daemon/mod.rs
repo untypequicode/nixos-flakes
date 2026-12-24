@@ -217,7 +217,6 @@ async fn shutdown_signal() {
 /// Réclame le nom de bus de session sans file d'attente ; `Ok(None)` : un autre démon le tient.
 async fn claim_bus_name() -> Result<Option<zbus::Connection>, String> {
     let connection = zbus::connection::Builder::session()
-        .map_err(|e| format!("D-Bus : {e}"))?
         .build()
         .await
         .map_err(|e| format!("D-Bus : {e}"))?;
@@ -228,7 +227,7 @@ async fn claim_bus_name() -> Result<Option<zbus::Connection>, String> {
         .map_err(|e| format!("D-Bus : {e}"))?
         .request_name(
             BUS_NAME.try_into().map_err(|e| format!("D-Bus : {e}"))?,
-            zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+            zbus::fdo::RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
         .map_err(|e| format!("D-Bus : {e}"))?;
